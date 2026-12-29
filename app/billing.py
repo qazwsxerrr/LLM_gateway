@@ -266,6 +266,16 @@ def _redis_int_to_points(raw: Any) -> Decimal:
     return quantize_points(Decimal(int(raw)) / REDIS_SCALE, rounding=ROUND_HALF_UP)
 
 
+async def release_inflight_by_id(redis: Any, user_id: str, request_id: str) -> None:
+    await redis.eval(
+        _RELEASE_INFLIGHT_LUA,
+        2,
+        _inflight_zkey(user_id),
+        _inflight_hkey(user_id),
+        request_id,
+    )
+
+
 async def bump_balance_version(redis: Any, user_id: str) -> None:
     await redis.incr(_bal_ver_key(user_id))
 
@@ -1050,8 +1060,11 @@ async def apply_settlement_job(
 
         return cost_points
     finally:
-        if job.reservation is not None and (committed or release_on_error):
-            await job.reservation.release()
+        if committed or release_on_error:
+            if job.reservation is not None:
+                await job.reservation.release()
+            else:
+                await release_inflight_by_id(redis, job.user_id, job.request_id)
 
 
 class SettlementQueue:
@@ -1095,17 +1108,32 @@ class SettlementQueue:
             self._wake_event.set()
         return recovered
 
-    async def _release_reservation_safe(self, request_id: str, fallback_res: InflightReservation | None) -> None:
+    async def _release_reservation_safe(
+        self,
+        user_id: str,
+        request_id: str,
+        fallback_res: InflightReservation | None,
+    ) -> None:
         res = self._reservations.pop(request_id, fallback_res)
-        if res is not None:
-            try:
+        try:
+            if res is not None:
                 await res.release()
-            except Exception as exc:
-                logger.warning("Failed to release reservation request_id={}: {}", request_id, exc)
+            else:
+                await release_inflight_by_id(self.redis, user_id, request_id)
+        except Exception as exc:
+            logger.warning("Failed to release reservation request_id={}: {}", request_id, exc)
 
     async def _worker(self, idx: int) -> None:
         while True:
-            raw = await self.redis.rpoplpush(self.pending_key, self.processing_key)
+            try:
+                raw = await self.redis.rpoplpush(self.pending_key, self.processing_key)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Settlement worker {} Redis dequeue error: {}", idx, exc)
+                await asyncio.sleep(0.25)
+                continue
+
             if raw is None:
                 self._wake_event.clear()
                 try:
@@ -1132,6 +1160,8 @@ class SettlementQueue:
                         )
                         last_exc = None
                         break
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as exc:
                         last_exc = exc
                         logger.warning(
@@ -1148,7 +1178,18 @@ class SettlementQueue:
 
                 if last_exc is None:
                     self._reservations.pop(job.request_id, None)
-                    await self.redis.lrem(self.processing_key, 1, raw)
+                    try:
+                        await self.redis.lrem(self.processing_key, 1, raw)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Settlement worker {} ack error request_id={}: {}",
+                            idx,
+                            job.request_id,
+                            exc,
+                        )
+                        await asyncio.sleep(0.25)
                 else:
                     logger.error(
                         "Settlement exhausted retries, moving to DLQ request_id={} user_id={}: {}",
@@ -1156,15 +1197,32 @@ class SettlementQueue:
                         job.user_id,
                         last_exc,
                     )
-                    await self.redis.lpush(self.dlq_key, job.to_json())
-                    await self.redis.lrem(self.processing_key, 1, raw)
-                    await self._release_reservation_safe(job.request_id, res)
+                    try:
+                        await self.redis.lpush(self.dlq_key, job.to_json())
+                        await self.redis.lrem(self.processing_key, 1, raw)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Settlement worker {} DLQ transfer error request_id={}: {}",
+                            idx,
+                            job.request_id,
+                            exc,
+                        )
+                        await asyncio.sleep(0.25)
+                    await self._release_reservation_safe(job.user_id, job.request_id, res)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Settlement worker {} crashed while decoding/handling raw job", idx)
-                await self.redis.lpush(self.dlq_key, raw)
-                await self.redis.lrem(self.processing_key, 1, raw)
+                try:
+                    await self.redis.lpush(self.dlq_key, raw)
+                    await self.redis.lrem(self.processing_key, 1, raw)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Settlement worker {} raw DLQ transfer error: {}", idx, exc)
+                    await asyncio.sleep(0.25)
             finally:
                 self._active_workers -= 1
 

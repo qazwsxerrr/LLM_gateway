@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, KeyRound, Plus, X } from "lucide-react";
 import {
   type ApiKeyItem,
@@ -85,6 +85,14 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
   const [togglingKeyId, setTogglingKeyId] = useState<number | null>(null);
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null);
+  const keysModalSessionRef = useRef(0);
+  const keysModalUserIdRef = useRef<string | null>(null);
+
+  const isCurrentKeysSession = useCallback(
+    (sessionId: number, userId: string) =>
+      keysModalSessionRef.current === sessionId && keysModalUserIdRef.current === userId,
+    []
+  );
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -205,20 +213,33 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
     }
   };
 
-  const loadUserKeys = useCallback(async (userId: string) => {
-    setKeysLoading(true);
-    setKeysError(null);
-    try {
-      const res = await fetchApiKeys(userId);
-      setApiKeys(res.items ?? []);
-    } catch (err) {
-      setKeysError(err instanceof Error ? err.message : "加载子密钥失败");
-    } finally {
-      setKeysLoading(false);
-    }
-  }, []);
+  const loadUserKeys = useCallback(
+    async (userId: string, sessionId: number) => {
+      if (!isCurrentKeysSession(sessionId, userId)) return;
+      setKeysLoading(true);
+      setKeysError(null);
+      try {
+        const res = await fetchApiKeys(userId);
+        if (isCurrentKeysSession(sessionId, userId)) {
+          setApiKeys(res.items ?? []);
+        }
+      } catch (err) {
+        if (isCurrentKeysSession(sessionId, userId)) {
+          setKeysError(err instanceof Error ? err.message : "加载子密钥失败");
+        }
+      } finally {
+        if (isCurrentKeysSession(sessionId, userId)) {
+          setKeysLoading(false);
+        }
+      }
+    },
+    [isCurrentKeysSession]
+  );
 
   const openApiKeysModal = (u: UserAccount) => {
+    if (creatingKey) return;
+    const sessionId = ++keysModalSessionRef.current;
+    keysModalUserIdRef.current = u.user_id;
     setKeysModalUser(u);
     setApiKeys([]);
     setKeysError(null);
@@ -226,10 +247,13 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
     setCreatedPlainKey(null);
     setCopiedField(null);
     setConfirmDeleteKeyId(null);
-    void loadUserKeys(u.user_id);
+    void loadUserKeys(u.user_id, sessionId);
   };
 
   const closeApiKeysModal = () => {
+    if (creatingKey) return;
+    keysModalSessionRef.current += 1;
+    keysModalUserIdRef.current = null;
     setKeysModalUser(null);
     setCreatedPlainKey(null);
     setConfirmDeleteKeyId(null);
@@ -238,20 +262,26 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
 
   const handleCreateApiKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!keysModalUser) return;
+    if (!keysModalUser || creatingKey) return;
+    const targetUserId = keysModalUser.user_id;
+    const sessionId = keysModalSessionRef.current;
     setCreatingKey(true);
     setKeysError(null);
     setCopiedField(null);
     try {
       const res = await createApiKey({
-        user_id: keysModalUser.user_id,
+        user_id: targetUserId,
         key_name: newKeyName.trim(),
       });
-      setCreatedPlainKey(res.api_key);
-      setNewKeyName("");
-      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+      if (isCurrentKeysSession(sessionId, targetUserId)) {
+        setCreatedPlainKey(res.api_key);
+        setNewKeyName("");
+      }
+      await Promise.all([loadUserKeys(targetUserId, sessionId), loadUsers()]);
     } catch (err) {
-      setKeysError(err instanceof Error ? err.message : "生成密钥失败");
+      if (isCurrentKeysSession(sessionId, targetUserId)) {
+        setKeysError(err instanceof Error ? err.message : "生成密钥失败");
+      }
     } finally {
       setCreatingKey(false);
     }
@@ -259,13 +289,17 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
 
   const handleToggleKeyEnabled = async (item: ApiKeyItem) => {
     if (!keysModalUser) return;
+    const targetUserId = keysModalUser.user_id;
+    const sessionId = keysModalSessionRef.current;
     setTogglingKeyId(item.id);
     setKeysError(null);
     try {
       await patchApiKey(item.id, { is_enabled: !item.is_enabled });
-      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+      await Promise.all([loadUserKeys(targetUserId, sessionId), loadUsers()]);
     } catch (err) {
-      setKeysError(err instanceof Error ? err.message : "更新状态失败");
+      if (isCurrentKeysSession(sessionId, targetUserId)) {
+        setKeysError(err instanceof Error ? err.message : "更新状态失败");
+      }
     } finally {
       setTogglingKeyId(null);
     }
@@ -273,14 +307,20 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
 
   const handleDeleteApiKey = async (id: number) => {
     if (!keysModalUser) return;
+    const targetUserId = keysModalUser.user_id;
+    const sessionId = keysModalSessionRef.current;
     setDeletingKeyId(id);
     setKeysError(null);
     try {
       await deleteApiKey(id);
-      setConfirmDeleteKeyId(null);
-      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+      if (isCurrentKeysSession(sessionId, targetUserId)) {
+        setConfirmDeleteKeyId(null);
+      }
+      await Promise.all([loadUserKeys(targetUserId, sessionId), loadUsers()]);
     } catch (err) {
-      setKeysError(err instanceof Error ? err.message : "删除密钥失败");
+      if (isCurrentKeysSession(sessionId, targetUserId)) {
+        setKeysError(err instanceof Error ? err.message : "删除密钥失败");
+      }
     } finally {
       setDeletingKeyId(null);
     }
@@ -444,6 +484,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                           </button>
                           <button
                             type="button"
+                            disabled={creatingKey}
                             onClick={() => openApiKeysModal(u)}
                             className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
                           >
@@ -718,7 +759,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
       {keysModalUser && (
         <div
           className="fixed inset-0 z-50 bg-black/25 flex items-center justify-center p-4 overflow-y-auto"
-          onClick={closeApiKeysModal}
+          onClick={creatingKey ? undefined : closeApiKeysModal}
         >
           <div
             className="gw-card w-full max-w-2xl p-5 space-y-4"
@@ -730,8 +771,9 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
               </h3>
               <button
                 type="button"
+                disabled={creatingKey}
                 onClick={closeApiKeysModal}
-                className="text-[#62666c] hover:text-[#202124] cursor-pointer"
+                className="text-[#62666c] hover:text-[#202124] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

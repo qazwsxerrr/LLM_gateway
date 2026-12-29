@@ -349,6 +349,28 @@ def _extract_non_stream_usage(
     return p_tok, c_tok, 0, 0, "tiktoken_fallback"
 
 
+def _validate_non_stream_chat_payload(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return "Chat HTTP 200 response must be a JSON object"
+    output = data.get("output")
+    if isinstance(output, list) and len(output) > 0:
+        return None
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if isinstance(choice.get("text"), str) and choice["text"]:
+                return None
+            msg = choice.get("message")
+            if isinstance(msg, dict) and any(
+                msg.get(k)
+                for k in ("content", "reasoning_content", "refusal", "tool_calls", "function_call")
+            ):
+                return None
+    return "Chat HTTP 200 response missing valid choices/content"
+
+
 @dataclass
 class _SseParseState:
     saw_data_line: bool = False
@@ -357,6 +379,7 @@ class _SseParseState:
     saw_usage: bool = False
     saw_finish_reason: bool = False
     first_error_msg: str | None = None
+    invalid_json_err: str | None = None
     upstream_usage: UsageTuple | None = None
     collected_parts: list[str] = field(default_factory=list)
 
@@ -377,10 +400,12 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
     try:
         obj = json.loads(payload_str)
     except json.JSONDecodeError:
-        state.saw_valid_event = True
+        if state.invalid_json_err is None:
+            state.invalid_json_err = f"Invalid SSE JSON: {payload_str[:200]}"
         return
     if not isinstance(obj, dict):
-        state.saw_valid_event = True
+        if state.invalid_json_err is None:
+            state.invalid_json_err = "SSE JSON payload must be an object"
         return
 
     err_msg = _extract_payload_error(obj)
@@ -389,7 +414,6 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
             state.first_error_msg = err_msg
         return
 
-    state.saw_valid_event = True
     if obj.get("type") == "error":
         if state.first_error_msg is None:
             state.first_error_msg = str(obj.get("message") or obj)[:500]
@@ -402,28 +426,40 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
 
     if obj.get("type") in ("response.completed", "message_stop"):
         state.saw_finish_reason = True
+        state.saw_valid_event = True
+    elif obj.get("type") == "content_block_delta":
+        state.saw_valid_event = True
 
     if isinstance(obj.get("delta"), str) and obj["delta"]:
         state.collected_parts.append(obj["delta"])
+        state.saw_valid_event = True
 
     for choice in obj.get("choices") or []:
         if not isinstance(choice, dict):
             continue
         if choice.get("finish_reason"):
             state.saw_finish_reason = True
+            state.saw_valid_event = True
+        if isinstance(choice.get("text"), str) and choice["text"]:
+            state.collected_parts.append(choice["text"])
+            state.saw_valid_event = True
         delta = choice.get("delta")
         if isinstance(delta, dict):
-            for key in ("content", "reasoning_content"):
+            for key in ("content", "reasoning_content", "refusal"):
                 val = delta.get(key)
                 if isinstance(val, str) and val:
                     state.collected_parts.append(val)
+                    state.saw_valid_event = True
             for tc in delta.get("tool_calls") or []:
+                state.saw_valid_event = True
                 fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
                 if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                     state.collected_parts.append(fn["arguments"])
             fc = delta.get("function_call")
-            if isinstance(fc, dict) and isinstance(fc.get("arguments"), str) and fc["arguments"]:
-                state.collected_parts.append(fc["arguments"])
+            if isinstance(fc, dict) and fc:
+                state.saw_valid_event = True
+                if isinstance(fc.get("arguments"), str) and fc["arguments"]:
+                    state.collected_parts.append(fc["arguments"])
 
 
 def _prepare_upstream_payload(
@@ -755,6 +791,7 @@ async def proxy_request(
                             if (
                                 state.saw_valid_event
                                 or state.first_error_msg is not None
+                                or state.invalid_json_err is not None
                                 or state.saw_done
                             ):
                                 break
@@ -770,6 +807,7 @@ async def proxy_request(
                     if first_read_err is None and not (
                         state.saw_valid_event
                         or state.first_error_msg is not None
+                        or state.invalid_json_err is not None
                         or state.saw_done
                     ):
                         # EOF before newline: flush remaining buffered text
@@ -784,11 +822,13 @@ async def proxy_request(
                     if invalid_stream_reason is None:
                         if state.first_error_msg is not None and not state.saw_valid_event:
                             invalid_stream_reason = f"SSE error event: {state.first_error_msg}"
+                        elif state.invalid_json_err is not None and not state.saw_valid_event:
+                            invalid_stream_reason = state.invalid_json_err
                         elif not state.saw_valid_event and state.saw_done:
                             invalid_stream_reason = "SSE stream returned [DONE] without content"
                         elif not state.saw_valid_event:
                             invalid_stream_reason = (
-                                "SSE heartbeat-only stream EOF"
+                                "SSE stream ended without valid output"
                                 if buffered_chunks
                                 else "Empty HTTP 200 stream"
                             )
@@ -1233,6 +1273,9 @@ async def proxy_request(
                             if route_kind in ("chat", "embeddings", "rerank", "images_generations")
                             else None
                         )
+
+                if fake_err is None and route_kind == "chat":
+                    fake_err = _validate_non_stream_chat_payload(data)
 
                 if fake_err is not None:
                     last_status = 502
