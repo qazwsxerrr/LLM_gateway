@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from loguru import logger
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from pydantic import BaseModel, ConfigDict, Field
 
 POINTS_QUANT = Decimal("0.00000001")
 REDIS_SCALE = Decimal("100000000")
@@ -705,8 +706,9 @@ async def ensure_candidate_budget(
         reservation.estimate_points = reserved
 
 
-@dataclass(slots=True)
-class SettlementJob:
+class SettlementJob(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     request_id: str
     user_id: str
     key_name: str
@@ -731,7 +733,7 @@ class SettlementJob:
     latency_ms: float = 0.0
     error_msg: str | None = None
     attempts: int = 0
-    reservation: InflightReservation | None = None
+    reservation: InflightReservation | None = Field(default=None, exclude=True)
 
     @classmethod
     def from_model_cfg(
@@ -781,67 +783,6 @@ class SettlementJob:
             latency_ms=latency_ms,
             error_msg=error_msg,
             reservation=reservation,
-        )
-
-    def to_json(self) -> str:
-        return json.dumps(
-            {
-                "request_id": self.request_id,
-                "user_id": self.user_id,
-                "key_name": self.key_name,
-                "requested_model": self.requested_model,
-                "actual_model": self.actual_model,
-                "used_fallback": bool(self.used_fallback),
-                "endpoint_type": self.endpoint_type,
-                "status": self.status,
-                "billing_mode": self.billing_mode,
-                "input_points_per_1m": self.input_points_per_1m,
-                "output_points_per_1m": self.output_points_per_1m,
-                "cache_points_per_1m": self.cache_points_per_1m,
-                "cache_write_points_per_1m": self.cache_write_points_per_1m,
-                "call_points": self.call_points,
-                "prompt_tokens": int(self.prompt_tokens),
-                "cached_tokens": int(self.cached_tokens),
-                "cache_write_tokens": int(self.cache_write_tokens),
-                "completion_tokens": int(self.completion_tokens),
-                "usage_source": self.usage_source,
-                "units": int(self.units),
-                "http_status": self.http_status,
-                "latency_ms": float(self.latency_ms),
-                "error_msg": self.error_msg,
-                "attempts": int(self.attempts),
-            },
-            ensure_ascii=False,
-        )
-
-    @classmethod
-    def from_json(cls, raw: str) -> SettlementJob:
-        obj = json.loads(raw)
-        return cls(
-            request_id=str(obj["request_id"]),
-            user_id=str(obj["user_id"]),
-            key_name=str(obj.get("key_name") or ""),
-            requested_model=str(obj["requested_model"]),
-            actual_model=str(obj["actual_model"]),
-            used_fallback=bool(obj.get("used_fallback", False)),
-            endpoint_type=str(obj["endpoint_type"]),
-            status=str(obj["status"]),
-            billing_mode=str(obj.get("billing_mode") or "per_token"),
-            input_points_per_1m=str(obj.get("input_points_per_1m") or "0"),
-            output_points_per_1m=str(obj.get("output_points_per_1m") or "0"),
-            cache_points_per_1m=str(obj.get("cache_points_per_1m") or "0"),
-            cache_write_points_per_1m=str(obj.get("cache_write_points_per_1m") or "0"),
-            call_points=str(obj.get("call_points") or "0"),
-            prompt_tokens=int(obj.get("prompt_tokens") or 0),
-            cached_tokens=int(obj.get("cached_tokens") or 0),
-            cache_write_tokens=int(obj.get("cache_write_tokens") or 0),
-            completion_tokens=int(obj.get("completion_tokens") or 0),
-            usage_source=str(obj.get("usage_source") or "upstream"),
-            units=int(obj.get("units") or 1),
-            http_status=int(obj["http_status"]) if obj.get("http_status") is not None else None,
-            latency_ms=float(obj.get("latency_ms") or 0.0),
-            error_msg=obj.get("error_msg"),
-            attempts=int(obj.get("attempts") or 0),
         )
 
 
@@ -1104,7 +1045,7 @@ class SettlementQueue:
 
             self._active_workers += 1
             try:
-                job = SettlementJob.from_json(raw)
+                job = SettlementJob.model_validate_json(raw)
                 res = self._reservations.get(job.request_id)
                 job.reservation = res
 
@@ -1158,7 +1099,7 @@ class SettlementQueue:
                         last_exc,
                     )
                     try:
-                        await self.redis.lpush(self.dlq_key, job.to_json())
+                        await self.redis.lpush(self.dlq_key, job.model_dump_json())
                         await self.redis.lrem(self.processing_key, 1, raw)
                     except asyncio.CancelledError:
                         raise
@@ -1189,7 +1130,7 @@ class SettlementQueue:
     async def submit(self, job: SettlementJob) -> None:
         if job.reservation is not None:
             self._reservations[job.request_id] = job.reservation
-        payload = job.to_json()
+        payload = job.model_dump_json()
         fallback_reason: str | None = None
         try:
             enqueued = int(

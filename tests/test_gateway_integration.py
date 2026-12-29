@@ -99,7 +99,7 @@ async def env_ctx():
         await redis.delete(*keys)
     invalidate_routing_cache()
     settings = Settings(_env_file=None, DATABASE_URL=db_url, REDIS_URL=_REDIS_TEST_URL, ADMIN_API_TOKEN="", SILICONFLOW_API_KEY="sk-sf", OPENAI_API_KEY="sk-oai", TENCENT_TOKENHUB_API_KEY="sk-th")
-    await ensure_tables(pool, settings, redis=redis)
+    await ensure_tables(pool, settings)
     sq = SettlementQueue(pool, redis, worker_count=2, max_retries=2)
     sq.start()
     try:
@@ -180,7 +180,7 @@ async def test_inflight_and_settlement_recovery(env_ctx: dict[str, Any], monkeyp
 
     job = SettlementJob(request_id="req_r1", user_id="u_rec", key_name="k", requested_model="m", actual_model="m", used_fallback=False, endpoint_type="chat", status="settled", billing_mode="per_call", call_points="8", units=1)
     sq = SettlementQueue(pool, redis, worker_count=1, max_retries=0, key_prefix="llm:test_rec")
-    await redis.lpush(sq.processing_key, job.to_json())
+    await redis.lpush(sq.processing_key, job.model_dump_json())
     assert await sq.recover_inflight() == 1
     sq.start()
     try:

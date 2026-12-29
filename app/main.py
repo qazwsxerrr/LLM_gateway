@@ -66,7 +66,7 @@ async def lifespan(app: FastAPI):
         trust_env=settings.UPSTREAM_TRUST_ENV,
     )
 
-    await ensure_tables(pool, settings, redis=redis)
+    await ensure_tables(pool, settings)
 
     settlement_queue = SettlementQueue(pool, redis, worker_count=4)
     await settlement_queue.recover_inflight()

@@ -121,6 +121,7 @@ DDL_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_llm_channel_log_model_created ON llm_channel_log (model_name, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_llm_channel_log_created ON llm_channel_log (created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_channel_log_request_id ON llm_channel_log (request_id)",
     """
     CREATE TABLE IF NOT EXISTS llm_anomaly_alert (
         id BIGSERIAL PRIMARY KEY,
@@ -136,21 +137,6 @@ DDL_STATEMENTS = [
 ]
 
 
-async def _get_column_type(cur: Any, table_name: str, column_name: str) -> str | None:
-    await cur.execute(
-        """
-        SELECT data_type
-        FROM information_schema.columns
-        WHERE table_schema = current_schema()
-          AND table_name = %s
-          AND column_name = %s
-        """,
-        (table_name, column_name),
-    )
-    row = await cur.fetchone()
-    return str(row["data_type"]).lower() if row is not None else None
-
-
 async def _table_has_rows(cur: Any, table_name: str) -> bool:
     await cur.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table_name)))
     return (await cur.fetchone()) is not None
@@ -159,7 +145,6 @@ async def _table_has_rows(cur: Any, table_name: str) -> bool:
 async def ensure_tables(
     pool: AsyncConnectionPool,
     settings: Settings | None = None,
-    redis: Any = None,
 ) -> None:
     cfg = settings or get_settings()
     sf_base = cfg.SILICONFLOW_BASE_URL or "https://api.siliconflow.cn/v1"
@@ -343,162 +328,10 @@ async def ensure_tables(
         ("u_admin", "系统管理员", "pro", Decimal("100000"), Decimal("100000"), 200_000),
     ]
 
-    migrated_micro = False
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             for ddl in DDL_STATEMENTS:
                 await cur.execute(ddl)
-
-            # Drop legacy routing columns from llm_model_config only if present
-            for legacy_col in ("fallback_model", "schedule_window", "schedule_target_model"):
-                if await _get_column_type(cur, "llm_model_config", legacy_col) is not None:
-                    await cur.execute(
-                        sql.SQL("ALTER TABLE llm_model_config DROP COLUMN IF EXISTS {}").format(
-                            sql.Identifier(legacy_col)
-                        )
-                    )
-
-            # Ensure NUMERIC(24, 8) rate columns on llm_model_config
-            for rate_col in (
-                "input_points_per_1m",
-                "output_points_per_1m",
-                "cache_points_per_1m",
-                "cache_write_points_per_1m",
-            ):
-                dtype = await _get_column_type(cur, "llm_model_config", rate_col)
-                if dtype is None:
-                    await cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE llm_model_config ADD COLUMN {} NUMERIC(24, 8) NOT NULL DEFAULT 0"
-                        ).format(sql.Identifier(rate_col))
-                    )
-                elif dtype != "numeric":
-                    await cur.execute(
-                        sql.SQL(
-                            "ALTER TABLE llm_model_config ALTER COLUMN {} TYPE NUMERIC(24, 8) USING {}::NUMERIC(24, 8)"
-                        ).format(sql.Identifier(rate_col), sql.Identifier(rate_col))
-                    )
-
-            if await _get_column_type(cur, "llm_model_config", "call_points") is None:
-                await cur.execute(
-                    "ALTER TABLE llm_model_config ADD COLUMN call_points NUMERIC(24, 8) NOT NULL DEFAULT 0"
-                )
-            if await _get_column_type(cur, "llm_model_config", "call_price_micro") is not None:
-                await cur.execute(
-                    "UPDATE llm_model_config SET call_points = ROUND(call_price_micro::NUMERIC / 1000, 8)"
-                )
-                await cur.execute("ALTER TABLE llm_model_config DROP COLUMN call_price_micro")
-                migrated_micro = True
-
-            # Migrate llm_user_account to single-points
-            if await _get_column_type(cur, "llm_user_account", "balance_points") is None:
-                await cur.execute(
-                    "ALTER TABLE llm_user_account ADD COLUMN balance_points NUMERIC(24, 8) NOT NULL DEFAULT 0"
-                )
-            if await _get_column_type(cur, "llm_user_account", "balance_micro") is not None:
-                await cur.execute(
-                    """
-                    SELECT conname
-                    FROM pg_constraint
-                    WHERE conrelid = 'llm_user_account'::regclass
-                      AND contype = 'c'
-                      AND pg_get_constraintdef(oid) ILIKE '%balance_micro%'
-                    """
-                )
-                for row in await cur.fetchall():
-                    await cur.execute(
-                        sql.SQL("ALTER TABLE llm_user_account DROP CONSTRAINT IF EXISTS {}").format(
-                            sql.Identifier(row["conname"])
-                        )
-                    )
-                await cur.execute(
-                    "UPDATE llm_user_account SET balance_points = ROUND(balance_micro::NUMERIC / 1000, 8)"
-                )
-                await cur.execute("ALTER TABLE llm_user_account DROP COLUMN balance_micro")
-                migrated_micro = True
-
-            if await _get_column_type(cur, "llm_user_account", "daily_limit_points") is None:
-                await cur.execute(
-                    "ALTER TABLE llm_user_account ADD COLUMN daily_limit_points NUMERIC(24, 8) NOT NULL DEFAULT 50000"
-                )
-            if await _get_column_type(cur, "llm_user_account", "daily_limit_micro") is not None:
-                await cur.execute(
-                    "UPDATE llm_user_account SET daily_limit_points = ROUND(daily_limit_micro::NUMERIC / 1000, 8)"
-                )
-                await cur.execute("ALTER TABLE llm_user_account DROP COLUMN daily_limit_micro")
-                migrated_micro = True
-
-            if await _get_column_type(cur, "llm_user_account", "frozen_micro") is not None:
-                await cur.execute("ALTER TABLE llm_user_account DROP COLUMN frozen_micro")
-                migrated_micro = True
-
-            # Migrate llm_usage_log to single-points
-            for col_name, col_ddl in (
-                ("cached_tokens", "INT NOT NULL DEFAULT 0"),
-                ("cache_write_tokens", "INT NOT NULL DEFAULT 0"),
-                ("key_name", "TEXT NOT NULL DEFAULT ''"),
-                ("cost_points", "NUMERIC(24, 8) NOT NULL DEFAULT 0"),
-            ):
-                if await _get_column_type(cur, "llm_usage_log", col_name) is None:
-                    await cur.execute(
-                        sql.SQL(f"ALTER TABLE llm_usage_log ADD COLUMN {{}} {col_ddl}").format(
-                            sql.Identifier(col_name)
-                        )
-                    )
-
-            if await _get_column_type(cur, "llm_usage_log", "cost_micro") is not None:
-                await cur.execute(
-                    "UPDATE llm_usage_log SET cost_points = ROUND(cost_micro::NUMERIC / 1000, 8)"
-                )
-                await cur.execute("ALTER TABLE llm_usage_log DROP COLUMN cost_micro")
-                migrated_micro = True
-
-            if await _get_column_type(cur, "llm_usage_log", "held_micro") is not None:
-                await cur.execute("ALTER TABLE llm_usage_log DROP COLUMN held_micro")
-                migrated_micro = True
-
-            # Only rebuild llm_usage_log status CHECK constraint if definition differs
-            await cur.execute(
-                """
-                SELECT conname, pg_get_constraintdef(oid) AS condef
-                FROM pg_constraint
-                WHERE conrelid = 'llm_usage_log'::regclass
-                  AND contype = 'c'
-                  AND pg_get_constraintdef(oid) ~* '\\mstatus\\M'
-                """
-            )
-            status_cons = await cur.fetchall()
-            has_expected_status_check = (
-                len(status_cons) == 1
-                and status_cons[0]["conname"] == "llm_usage_log_status_check"
-                and "settled" in status_cons[0]["condef"]
-                and "failed" in status_cons[0]["condef"]
-                and "holding" not in status_cons[0]["condef"]
-                and "refunded" not in status_cons[0]["condef"]
-            )
-            if not has_expected_status_check:
-                await cur.execute(
-                    "UPDATE llm_usage_log SET status = 'failed' WHERE status NOT IN ('settled', 'failed')"
-                )
-                for row in status_cons:
-                    await cur.execute(
-                        sql.SQL("ALTER TABLE llm_usage_log DROP CONSTRAINT IF EXISTS {}").format(
-                            sql.Identifier(row["conname"])
-                        )
-                    )
-                await cur.execute(
-                    """
-                    ALTER TABLE llm_usage_log
-                    ADD CONSTRAINT llm_usage_log_status_check CHECK (status IN ('settled', 'failed'))
-                    """
-                )
-
-            # Add request_id correlation column to llm_channel_log
-            if await _get_column_type(cur, "llm_channel_log", "request_id") is None:
-                await cur.execute("ALTER TABLE llm_channel_log ADD COLUMN request_id TEXT")
-            await cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_llm_channel_log_request_id ON llm_channel_log (request_id)"
-            )
 
             # One-time seeding: only populate when each table is completely empty
             if not await _table_has_rows(cur, "llm_model_config"):
@@ -543,11 +376,3 @@ async def ensure_tables(
                         u,
                     )
         await conn.commit()
-
-    if migrated_micro and redis is not None:
-        stale_keys: list[str] = []
-        for pattern in ("llm:quota:day:*", "llm:inflight:*"):
-            async for key in redis.scan_iter(match=pattern):
-                stale_keys.append(key)
-        if stale_keys:
-            await redis.delete(*stale_keys)
