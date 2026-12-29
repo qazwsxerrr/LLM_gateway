@@ -1,0 +1,14 @@
+.env
+.cache/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+frontend/dist/
+
+# Local design docs & notes
+AGENTS.md
+DESIGN.md
+IMPLEMENTATION.md
+MODELS.md
+/*.html

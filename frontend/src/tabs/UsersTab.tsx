@@ -1,0 +1,755 @@
+import { useCallback, useEffect, useState } from "react";
+import { Check, Copy, KeyRound, Plus, X } from "lucide-react";
+import {
+  type ApiKeyItem,
+  type UserAccount,
+  type UserTier,
+  copyText,
+  createApiKey,
+  deleteApiKey,
+  fetchApiKeys,
+  fetchUsers,
+  formatDateTime,
+  formatPoints,
+  patchApiKey,
+  upsertUser,
+} from "../api";
+
+interface UsersTabProps {
+  refreshKey: number;
+}
+
+interface UserModalState {
+  isNew: boolean;
+  user_id: string;
+  display_name: string;
+  tier: UserTier;
+  credit_delta_points: string;
+  daily_limit_points: number;
+  alert_5m_tokens: number;
+  is_enabled: boolean;
+  current_balance_points: number;
+}
+
+const INITIAL_NEW_USER: UserModalState = {
+  isNew: true,
+  user_id: "",
+  display_name: "",
+  tier: "basic",
+  credit_delta_points: "10000",
+  daily_limit_points: 50000,
+  alert_5m_tokens: 100000,
+  is_enabled: true,
+  current_balance_points: 0,
+};
+
+export default function UsersTab({ refreshKey }: UsersTabProps) {
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
+
+  const [userModal, setUserModal] = useState<UserModalState | null>(null);
+  const [savingUser, setSavingUser] = useState(false);
+
+  // API Keys modal state
+  const [keysModalUser, setKeysModalUser] = useState<UserAccount | null>(null);
+  const [apiKeys, setApiKeys] = useState<ApiKeyItem[]>([]);
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [createdPlainKey, setCreatedPlainKey] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<"key" | "curl" | null>(null);
+  const [togglingKeyId, setTogglingKeyId] = useState<number | null>(null);
+  const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<number | null>(null);
+  const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null);
+
+  const loadUsers = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchUsers();
+      setUsers(res.items ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers, refreshKey]);
+
+  const handleToggleUserEnabled = async (u: UserAccount) => {
+    setTogglingUserId(u.user_id);
+    setError(null);
+    try {
+      await upsertUser({
+        user_id: u.user_id,
+        display_name: u.display_name,
+        tier: u.tier,
+        daily_limit_points: u.daily_limit_points,
+        alert_5m_tokens: u.alert_5m_tokens,
+        is_enabled: !u.is_enabled,
+      });
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "操作失败");
+    } finally {
+      setTogglingUserId(null);
+    }
+  };
+
+  const openEditModal = (u: UserAccount) => {
+    setUserModal({
+      isNew: false,
+      user_id: u.user_id,
+      display_name: u.display_name,
+      tier: u.tier,
+      credit_delta_points: "0",
+      daily_limit_points: u.daily_limit_points,
+      alert_5m_tokens: u.alert_5m_tokens,
+      is_enabled: u.is_enabled,
+      current_balance_points: u.balance_points,
+    });
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userModal) return;
+    const uid = userModal.user_id.trim();
+    if (!uid) {
+      setError("请输入用户 ID");
+      return;
+    }
+    const delta = Number(userModal.credit_delta_points || 0);
+    if (!Number.isFinite(delta)) {
+      setError("积分变动需为有效数字");
+      return;
+    }
+
+    setSavingUser(true);
+    setError(null);
+    try {
+      await upsertUser({
+        user_id: uid,
+        display_name: userModal.display_name.trim() || uid,
+        tier: userModal.tier,
+        daily_limit_points: userModal.daily_limit_points,
+        alert_5m_tokens: userModal.alert_5m_tokens,
+        is_enabled: userModal.is_enabled,
+        credit_delta_points: delta,
+      });
+      setUserModal(null);
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存失败");
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const loadUserKeys = useCallback(async (userId: string) => {
+    setKeysLoading(true);
+    setKeysError(null);
+    try {
+      const res = await fetchApiKeys(userId);
+      setApiKeys(res.items ?? []);
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : "加载子密钥失败");
+    } finally {
+      setKeysLoading(false);
+    }
+  }, []);
+
+  const openApiKeysModal = (u: UserAccount) => {
+    setKeysModalUser(u);
+    setApiKeys([]);
+    setKeysError(null);
+    setNewKeyName("");
+    setCreatedPlainKey(null);
+    setCopiedField(null);
+    setConfirmDeleteKeyId(null);
+    void loadUserKeys(u.user_id);
+  };
+
+  const closeApiKeysModal = () => {
+    setKeysModalUser(null);
+    setCreatedPlainKey(null);
+    setConfirmDeleteKeyId(null);
+    setKeysError(null);
+  };
+
+  const handleCreateApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!keysModalUser) return;
+    setCreatingKey(true);
+    setKeysError(null);
+    setCopiedField(null);
+    try {
+      const res = await createApiKey({
+        user_id: keysModalUser.user_id,
+        key_name: newKeyName.trim(),
+      });
+      setCreatedPlainKey(res.api_key);
+      setNewKeyName("");
+      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : "生成密钥失败");
+    } finally {
+      setCreatingKey(false);
+    }
+  };
+
+  const handleToggleKeyEnabled = async (item: ApiKeyItem) => {
+    if (!keysModalUser) return;
+    setTogglingKeyId(item.id);
+    setKeysError(null);
+    try {
+      await patchApiKey(item.id, { is_enabled: !item.is_enabled });
+      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : "更新状态失败");
+    } finally {
+      setTogglingKeyId(null);
+    }
+  };
+
+  const handleDeleteApiKey = async (id: number) => {
+    if (!keysModalUser) return;
+    setDeletingKeyId(id);
+    setKeysError(null);
+    try {
+      await deleteApiKey(id);
+      setConfirmDeleteKeyId(null);
+      await Promise.all([loadUserKeys(keysModalUser.user_id), loadUsers()]);
+    } catch (err) {
+      setKeysError(err instanceof Error ? err.message : "删除密钥失败");
+    } finally {
+      setDeletingKeyId(null);
+    }
+  };
+
+  const handleCopy = async (text: string, field: "key" | "curl") => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(null), 2000);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {error && (
+        <div className="rounded-xl border border-[#e3b2b7] bg-[#fbecef] px-4 py-2.5 text-[13px] text-[#982633] flex items-center justify-between">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-[12px] underline cursor-pointer"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      <section className="gw-card overflow-hidden">
+        <div className="px-4 py-3 border-b border-[#dedfd7] flex items-center justify-between gap-3">
+          <h2 className="text-[14px] font-semibold text-[#202124]">用户列表</h2>
+          <button
+            type="button"
+            onClick={() => setUserModal({ ...INITIAL_NEW_USER })}
+            className="btn-primary-soft !py-1.5 !px-3"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>新增用户</span>
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-[13px]">
+            <thead>
+              <tr className="bg-[#f1f1ec] text-[#62666c] text-[12px] border-b border-[#dedfd7]">
+                <th className="py-2 px-4 font-medium">用户</th>
+                <th className="py-2 px-3 font-medium">套餐</th>
+                <th className="py-2 px-3 font-medium text-right">积分余额</th>
+                <th className="py-2 px-3 font-medium text-right">今日已用 / 日限额</th>
+                <th className="py-2 px-3 font-medium text-right">5分钟预警 (Tokens)</th>
+                <th className="py-2 px-3 font-medium text-center">子密钥</th>
+                <th className="py-2 px-3 font-medium text-center">启用</th>
+                <th className="py-2 px-4 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#dedfd7]">
+              {users.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-6 text-center text-[#62666c] text-[12.5px]">
+                    {loading ? "加载中..." : "暂无用户"}
+                  </td>
+                </tr>
+              ) : (
+                users.map((u) => (
+                  <tr key={u.user_id} className="hover:bg-[#ecfafa] transition-colors">
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      <span className="num-mono font-medium text-[#202124]">{u.user_id}</span>
+                      {u.display_name && u.display_name !== u.user_id && (
+                        <span className="text-[12px] text-[#62666c] ml-2">
+                          {u.display_name}
+                        </span>
+                      )}
+                    </td>
+
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={
+                          u.tier === "pro"
+                            ? "pill pill-teal num-mono !text-[11px] !px-2 !py-0"
+                            : "pill pill-muted num-mono !text-[11px] !px-2 !py-0"
+                        }
+                      >
+                        {u.tier}
+                      </span>
+                    </td>
+
+                    <td className="py-2.5 px-3 text-right num-mono font-medium text-[#202124] whitespace-nowrap">
+                      <span
+                        className={
+                          u.balance_points < 0 ? "text-[#982633] font-semibold" : undefined
+                        }
+                      >
+                        {formatPoints(u.balance_points, 3)}
+                      </span>
+                      {u.balance_points < 0 && (
+                        <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
+                          欠费
+                        </span>
+                      )}
+                      {u.frozen_points > 0 && (
+                        <span className="text-[11px] text-[#794406] ml-1.5">
+                          (冻 {formatPoints(u.frozen_points, 3)})
+                        </span>
+                      )}
+                    </td>
+
+                    <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap">
+                      {formatPoints(u.today_used_points, 3)}{" "}
+                      <span className="text-[#62666c]">
+                        / {formatPoints(u.daily_limit_points, 0)}
+                      </span>
+                    </td>
+
+                    <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#62666c] whitespace-nowrap">
+                      {u.alert_5m_tokens.toLocaleString("zh-CN")}
+                    </td>
+
+                    <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                      <span
+                        className={`num-mono text-[12.5px] ${
+                          (u.active_keys_count ?? 0) > 0
+                            ? "text-[#006265] font-semibold"
+                            : "text-[#62666c]"
+                        }`}
+                      >
+                        {u.active_keys_count ?? 0}/{u.keys_count ?? 0}
+                      </span>
+                    </td>
+
+                    <td className="py-2.5 px-3 text-center">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={u.is_enabled}
+                        data-checked={String(u.is_enabled)}
+                        disabled={togglingUserId === u.user_id}
+                        onClick={() => handleToggleUserEnabled(u)}
+                        className="gw-switch"
+                      >
+                        <span className="gw-switch-thumb" />
+                      </button>
+                    </td>
+
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(u)}
+                          className="btn-primary-soft !py-1 !px-2.5 !text-[12px]"
+                        >
+                          调额
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openApiKeysModal(u)}
+                          className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-[#006265]" />
+                          <span>API Keys</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Edit / Create User Modal */}
+      {userModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/25 flex items-center justify-center p-4"
+          onClick={() => setUserModal(null)}
+        >
+          <div
+            className="gw-card w-full max-w-md p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#dedfd7]">
+              <h3 className="text-[15px] font-semibold text-[#202124]">
+                {userModal.isNew ? "新增用户" : `调额 · ${userModal.user_id}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setUserModal(null)}
+                className="text-[#62666c] hover:text-[#202124] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveUser} className="mt-4 space-y-3">
+              {!userModal.isNew && (
+                <div className="rounded-lg bg-[#f1f1ec] px-3 py-2 flex items-center justify-between text-[12.5px]">
+                  <span className="text-[#62666c]">当前余额</span>
+                  <span className="inline-flex items-center">
+                    <span
+                      className={`num-mono font-semibold ${
+                        userModal.current_balance_points < 0
+                          ? "text-[#982633]"
+                          : "text-[#006265]"
+                      }`}
+                    >
+                      {formatPoints(userModal.current_balance_points, 3)}
+                    </span>
+                    {userModal.current_balance_points < 0 && (
+                      <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
+                        欠费
+                      </span>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">用户 ID *</label>
+                  <input
+                    type="text"
+                    required
+                    readOnly={!userModal.isNew}
+                    value={userModal.user_id}
+                    onChange={(e) =>
+                      setUserModal((p) => (p ? { ...p, user_id: e.target.value } : p))
+                    }
+                    placeholder="u_dev"
+                    className="gw-input num-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">备注名</label>
+                  <input
+                    type="text"
+                    value={userModal.display_name}
+                    onChange={(e) =>
+                      setUserModal((p) =>
+                        p ? { ...p, display_name: e.target.value } : p
+                      )
+                    }
+                    className="gw-input"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">
+                    {userModal.isNew ? "初始积分" : "积分增减（负数为扣减）"}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={userModal.credit_delta_points}
+                    onChange={(e) =>
+                      setUserModal((p) =>
+                        p ? { ...p, credit_delta_points: e.target.value } : p
+                      )
+                    }
+                    className="gw-input num-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">套餐</label>
+                  <select
+                    value={userModal.tier}
+                    onChange={(e) =>
+                      setUserModal((p) =>
+                        p ? { ...p, tier: e.target.value as UserTier } : p
+                      )
+                    }
+                    className="gw-input"
+                  >
+                    <option value="basic">basic</option>
+                    <option value="pro">pro</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">
+                    单日限额 (积分)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={userModal.daily_limit_points}
+                    onChange={(e) =>
+                      setUserModal((p) =>
+                        p
+                          ? {
+                              ...p,
+                              daily_limit_points: Math.max(
+                                0,
+                                Number(e.target.value) || 0
+                              ),
+                            }
+                          : p
+                      )
+                    }
+                    className="gw-input num-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] text-[#62666c] mb-1">
+                    5分钟预警 (Tokens)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={userModal.alert_5m_tokens}
+                    onChange={(e) =>
+                      setUserModal((p) =>
+                        p
+                          ? {
+                              ...p,
+                              alert_5m_tokens: Math.max(
+                                1,
+                                parseInt(e.target.value || "100000", 10)
+                              ),
+                            }
+                          : p
+                      )
+                    }
+                    className="gw-input num-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#dedfd7]">
+                <button
+                  type="button"
+                  onClick={() => setUserModal(null)}
+                  className="btn-secondary-soft"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingUser}
+                  className="btn-primary-soft"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{savingUser ? "保存中..." : "保存"}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-Key Management Modal */}
+      {keysModalUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/25 flex items-center justify-center p-4 overflow-y-auto"
+          onClick={closeApiKeysModal}
+        >
+          <div
+            className="gw-card w-full max-w-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#dedfd7]">
+              <h3 className="text-[15px] font-semibold text-[#202124]">
+                API Keys · <span className="num-mono">{keysModalUser.user_id}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={closeApiKeysModal}
+                className="text-[#62666c] hover:text-[#202124] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {keysError && (
+              <div className="rounded-lg border border-[#e3b2b7] bg-[#fbecef] px-3 py-2 text-[12.5px] text-[#982633]">
+                {keysError}
+              </div>
+            )}
+
+            <form onSubmit={handleCreateApiKey} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder="子密钥名称（如 MCP平台 / RAG项目 / 本地Codex）"
+                className="gw-input flex-1"
+              />
+              <button
+                type="submit"
+                disabled={creatingKey}
+                className="btn-primary-soft shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{creatingKey ? "生成中..." : "生成 Key"}</span>
+              </button>
+            </form>
+
+            {createdPlainKey && (
+              <div className="gw-card-amber p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-[12px] text-[#794406]">
+                  <span className="font-semibold">新密钥仅展示一次，请立即保存</span>
+                  <button
+                    type="button"
+                    onClick={() => setCreatedPlainKey(null)}
+                    className="text-[#794406] hover:underline cursor-pointer"
+                  >
+                    收起
+                  </button>
+                </div>
+                <div className="rounded-lg bg-white/90 border border-[#e2be87] px-3 py-2 num-mono text-[12.5px] text-[#202124] break-all select-all">
+                  {createdPlainKey}
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopy(
+                        `curl http://127.0.0.1:8010/v1/chat/completions -H "Authorization: Bearer ${createdPlainKey}" -H "Content-Type: application/json" -d '{"model":"chat-default","messages":[{"role":"user","content":"hi"}]}'`,
+                        "curl"
+                      )
+                    }
+                    className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{copiedField === "curl" ? "已复制" : "复制 curl"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(createdPlainKey, "key")}
+                    className="btn-primary-soft !py-1 !px-2.5 !text-[12px]"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{copiedField === "key" ? "已复制" : "复制 Key"}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-x-auto border border-[#dedfd7] rounded-lg max-h-[50vh] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-[12.5px]">
+                <thead>
+                  <tr className="bg-[#f1f1ec] text-[#62666c] text-[12px] border-b border-[#dedfd7] sticky top-0">
+                    <th className="py-2 px-3 font-medium">名称</th>
+                    <th className="py-2 px-3 font-medium">密钥</th>
+                    <th className="py-2 px-3 font-medium">创建时间</th>
+                    <th className="py-2 px-3 font-medium text-center">启用</th>
+                    <th className="py-2 px-3 font-medium text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#dedfd7]">
+                  {apiKeys.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-6 text-center text-[#62666c]">
+                        {keysLoading ? "加载中..." : "暂无子密钥"}
+                      </td>
+                    </tr>
+                  ) : (
+                    apiKeys.map((item) => (
+                      <tr key={item.id} className="hover:bg-[#ecfafa] transition-colors">
+                        <td className="py-2 px-3 text-[#202124] whitespace-nowrap">
+                          {item.key_name || <span className="text-[#9aa0a6]">未命名</span>}
+                        </td>
+                        <td className="py-2 px-3 num-mono text-[12px] text-[#62666c] whitespace-nowrap">
+                          {item.key_masked}
+                        </td>
+                        <td className="py-2 px-3 num-mono text-[12px] text-[#62666c] whitespace-nowrap">
+                          {formatDateTime(item.created_at)}
+                        </td>
+                        <td className="py-2 px-3 text-center">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={item.is_enabled}
+                            data-checked={String(item.is_enabled)}
+                            disabled={togglingKeyId === item.id}
+                            onClick={() => handleToggleKeyEnabled(item)}
+                            className="gw-switch"
+                          >
+                            <span className="gw-switch-thumb" />
+                          </button>
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          {confirmDeleteKeyId === item.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={deletingKeyId === item.id}
+                                onClick={() => handleDeleteApiKey(item.id)}
+                                className="btn-danger-soft !py-0.5 !px-2 !text-[12px]"
+                              >
+                                确认
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKeyId(null)}
+                                className="btn-secondary-soft !py-0.5 !px-2 !text-[12px]"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteKeyId(item.id)}
+                              className="btn-danger-soft !py-0.5 !px-2 !text-[12px]"
+                            >
+                              删除
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
