@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +16,10 @@ _ROUTING_CACHE: TTLCache = TTLCache(maxsize=4, ttl=10.0)
 _MODELS_CACHE_KEY = "models_by_name"
 _GROUPS_CACHE_KEY = "route_groups_by_name"
 _SCHEDULE_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$")
+
+CB_FAIL_THRESHOLD = 3
+CB_COOLDOWN_SEC = 60
+CB_PROBE_LOCK_SEC = 15
 
 _RPM_LUA = """
 local c = redis.call('INCR', KEYS[1])
@@ -88,6 +93,27 @@ def is_in_schedule_window(window: str, now: datetime | None = None) -> bool:
     return cur_min >= start_min or cur_min < end_min
 
 
+def list_route_group_candidate_names(
+    grp: dict[str, Any],
+    now: datetime | None = None,
+) -> list[str]:
+    ordered_names: list[str] = []
+    sched_win = (grp.get("schedule_window") or "").strip()
+    sched_primary = (grp.get("schedule_primary_model") or "").strip()
+    if sched_win and sched_primary and is_in_schedule_window(sched_win, now):
+        ordered_names.append(sched_primary)
+
+    primary_name = (grp.get("primary_model") or "").strip()
+    if primary_name and primary_name not in ordered_names:
+        ordered_names.append(primary_name)
+
+    for fb in grp.get("fallback_models") or []:
+        fb_name = (fb or "").strip()
+        if fb_name and fb_name not in ordered_names:
+            ordered_names.append(fb_name)
+    return ordered_names
+
+
 def resolve_upstream_url(model_cfg: dict[str, Any], route_kind: str = "") -> str:
     url = (model_cfg.get("upstream_url") or "").strip().rstrip("/")
     etype = model_cfg.get("endpoint_type") or ""
@@ -115,12 +141,76 @@ async def acquire_rpm_slot(
     now: datetime | None = None,
 ) -> bool:
     if rpm_limit <= 0:
-        return False
+        return True
     dt = now or datetime.now()
     bucket = dt.strftime("%Y%m%d%H%M")
     key = f"llm:rl:{model_name}:{bucket}"
     count = int(await redis.eval(_RPM_LUA, 1, key))
     return count <= rpm_limit
+
+
+def _cb_fail_key(model_name: str) -> str:
+    return f"llm:cb:fail:{model_name}"
+
+
+def _cb_open_key(model_name: str) -> str:
+    return f"llm:cb:open:{model_name}"
+
+
+def _cb_probe_key(model_name: str) -> str:
+    return f"llm:cb:probe:{model_name}"
+
+
+async def is_circuit_open(
+    redis: Any,
+    model_name: str,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    open_until_raw = await redis.get(_cb_open_key(model_name))
+    if not open_until_raw:
+        return False
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    try:
+        open_until = int(open_until_raw)
+    except ValueError:
+        return False
+    if cur_ms < open_until:
+        return True
+    # Cooldown expired: allow exactly one half-open probe
+    acquired = await redis.set(_cb_probe_key(model_name), "1", nx=True, ex=CB_PROBE_LOCK_SEC)
+    return not bool(acquired)
+
+
+async def record_circuit_success(redis: Any, model_name: str) -> None:
+    await redis.delete(
+        _cb_fail_key(model_name),
+        _cb_open_key(model_name),
+        _cb_probe_key(model_name),
+    )
+
+
+async def record_circuit_failure(
+    redis: Any,
+    model_name: str,
+    *,
+    now_ms: int | None = None,
+) -> None:
+    cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    fail_key = _cb_fail_key(model_name)
+    open_key = _cb_open_key(model_name)
+    probe_key = _cb_probe_key(model_name)
+
+    fail_count = int(await redis.incr(fail_key))
+    await redis.expire(fail_key, 120)
+    already_open = bool(await redis.exists(open_key))
+    if fail_count >= CB_FAIL_THRESHOLD or already_open:
+        await redis.set(
+            open_key,
+            str(cur_ms + CB_COOLDOWN_SEC * 1000),
+            ex=CB_COOLDOWN_SEC + 30,
+        )
+        await redis.delete(probe_key)
 
 
 async def resolve_candidates(
@@ -146,21 +236,7 @@ async def resolve_candidates(
                 detail=f"Route group '{requested_model}' is '{grp['endpoint_type']}', expected '{expected_endpoint_type}'",
             )
 
-        ordered_names: list[str] = []
-        sched_win = (grp.get("schedule_window") or "").strip()
-        sched_primary = (grp.get("schedule_primary_model") or "").strip()
-        if sched_win and sched_primary and is_in_schedule_window(sched_win, now):
-            ordered_names.append(sched_primary)
-
-        primary_name = (grp.get("primary_model") or "").strip()
-        if primary_name and primary_name not in ordered_names:
-            ordered_names.append(primary_name)
-
-        for fb in grp.get("fallback_models") or []:
-            fb_name = (fb or "").strip()
-            if fb_name and fb_name not in ordered_names:
-                ordered_names.append(fb_name)
-
+        ordered_names = list_route_group_candidate_names(grp, now=now)
         available_cfgs = [
             models[name]
             for name in ordered_names

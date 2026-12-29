@@ -9,8 +9,7 @@ export interface OverviewStats {
   today_fallback_count: number;
   today_failed_count: number;
   today_total_tokens: number;
-  today_cost_micro: number;
-  today_cost_points: number;
+  today_cost_points: string;
   active_models_count: number;
   unresolved_alerts_count: number;
 }
@@ -46,8 +45,7 @@ export interface UsageLog {
   cache_write_tokens: number;
   completion_tokens: number;
   usage_source: string;
-  cost_micro: number;
-  cost_points: number;
+  cost_points: string;
   status: LogStatus;
   http_status: number | null;
   latency_ms: number;
@@ -70,12 +68,11 @@ export interface ModelConfig {
   upstream_url: string;
   api_key_env: string;
   billing_mode: BillingMode;
-  input_points_per_1m: number;
-  output_points_per_1m: number;
-  cache_points_per_1m: number;
-  cache_write_points_per_1m: number;
-  call_price_micro: number;
-  call_points: number;
+  input_points_per_1m: string;
+  output_points_per_1m: string;
+  cache_points_per_1m: string;
+  cache_write_points_per_1m: string;
+  call_points: string;
   default_max_tokens: number;
   rpm_limit: number;
   timeout_sec: number;
@@ -96,11 +93,11 @@ export interface ModelUpsertPayload {
   upstream_url: string;
   api_key_env: string;
   billing_mode: BillingMode;
-  input_points_per_1m: number;
-  output_points_per_1m: number;
-  cache_points_per_1m: number;
-  cache_write_points_per_1m: number;
-  call_points: number;
+  input_points_per_1m: string;
+  output_points_per_1m: string;
+  cache_points_per_1m: string;
+  cache_write_points_per_1m: string;
+  call_points: string;
   default_max_tokens: number;
   rpm_limit: number;
   timeout_sec: number;
@@ -138,14 +135,10 @@ export interface UserAccount {
   user_id: string;
   display_name: string;
   tier: UserTier;
-  balance_micro: number;
-  balance_points: number;
-  frozen_micro: number;
-  frozen_points: number;
-  daily_limit_micro: number;
-  daily_limit_points: number;
-  today_used_micro: number;
-  today_used_points: number;
+  balance_points: string;
+  frozen_points: string;
+  daily_limit_points: string;
+  today_used_points: string;
   alert_5m_tokens: number;
   keys_count: number;
   active_keys_count: number;
@@ -154,17 +147,33 @@ export interface UserAccount {
 }
 
 export interface UsersResponse {
-  items: UserAccount[];
+  items: UsersResponseItem[];
 }
 
-export interface UserUpsertPayload {
+export type UsersResponseItem = UserAccount;
+
+export interface UserCreatePayload {
   user_id: string;
+  display_name: string;
+  tier: UserTier;
+  initial_balance_points: string;
+  daily_limit_points: string;
+  alert_5m_tokens: number;
+  is_enabled: boolean;
+}
+
+export interface UserPatchPayload {
   display_name?: string;
   tier?: UserTier;
-  daily_limit_points?: number;
+  daily_limit_points?: string;
   alert_5m_tokens?: number;
   is_enabled?: boolean;
-  credit_delta_points?: number;
+}
+
+export interface BalanceAdjustPayload {
+  delta_points: string;
+  idempotency_key: string;
+  reason?: string;
 }
 
 export interface ApiKeyItem {
@@ -203,6 +212,7 @@ export interface PatchApiKeyResponse {
 
 export interface ChannelBar {
   id: number;
+  request_id?: string | null;
   is_success: boolean;
   http_status: number | null;
   ttft_ms: number | null;
@@ -255,6 +265,13 @@ export function setAdminToken(token: string): void {
   } catch {
     // ignore storage errors
   }
+}
+
+function encodePathSegments(raw: string): string {
+  return raw
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
 }
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -353,6 +370,13 @@ export function upsertModel(payload: ModelUpsertPayload): Promise<unknown> {
   });
 }
 
+export function patchModelEnabled(modelName: string, isEnabled: boolean): Promise<unknown> {
+  return apiRequest<unknown>(`/admin/api/models/${encodePathSegments(modelName)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ is_enabled: isEnabled }),
+  });
+}
+
 export function deleteModel(modelName: string): Promise<{ ok: boolean }> {
   const qs = new URLSearchParams({ model_name: modelName });
   return apiRequest<{ ok: boolean }>(`/admin/api/models?${qs.toString()}`, {
@@ -371,6 +395,13 @@ export function upsertRouteGroup(payload: RouteGroupUpsertPayload): Promise<unkn
   });
 }
 
+export function patchRouteGroupEnabled(groupName: string, isEnabled: boolean): Promise<unknown> {
+  return apiRequest<unknown>(`/admin/api/route-groups/${encodePathSegments(groupName)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ is_enabled: isEnabled }),
+  });
+}
+
 export function deleteRouteGroup(groupName: string): Promise<{ ok: boolean }> {
   const qs = new URLSearchParams({ group_name: groupName });
   return apiRequest<{ ok: boolean }>(`/admin/api/route-groups?${qs.toString()}`, {
@@ -382,11 +413,31 @@ export function fetchUsers(): Promise<UsersResponse> {
   return apiRequest<UsersResponse>("/admin/api/users");
 }
 
-export function upsertUser(payload: UserUpsertPayload): Promise<unknown> {
+export function createUser(payload: UserCreatePayload): Promise<unknown> {
   return apiRequest<unknown>("/admin/api/users", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function patchUser(userId: string, payload: UserPatchPayload): Promise<unknown> {
+  return apiRequest<unknown>(`/admin/api/users/${encodeURIComponent(userId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function adjustUserBalance(
+  userId: string,
+  payload: BalanceAdjustPayload
+): Promise<{ ok: boolean; deduplicated: boolean }> {
+  return apiRequest<{ ok: boolean; deduplicated: boolean }>(
+    `/admin/api/users/${encodeURIComponent(userId)}/adjust-balance`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function fetchApiKeys(userId: string): Promise<ApiKeysResponse> {
@@ -426,13 +477,29 @@ export function fetchChannels(range: ChannelRange): Promise<ChannelsResponse> {
   return apiRequest<ChannelsResponse>(`/admin/api/channels?${qs.toString()}`);
 }
 
-export function formatPoints(value: number | null | undefined, maxDecimals = 3): string {
-  const num = Number(value ?? 0);
-  if (!Number.isFinite(num)) return "0";
-  return num.toLocaleString("zh-CN", {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: maxDecimals,
-  });
+export function isNegativePoints(value: string | number | null | undefined): boolean {
+  const raw = String(value ?? "").trim();
+  if (!raw.startsWith("-")) return false;
+  return /[1-9]/.test(raw.slice(1));
+}
+
+export function isPositivePoints(value: string | number | null | undefined): boolean {
+  const raw = String(value ?? "").trim();
+  if (!raw || raw.startsWith("-")) return false;
+  return /[1-9]/.test(raw);
+}
+
+export function formatPoints(value: string | number | null | undefined, maxDecimals = 8): string {
+  const raw = String(value ?? "0").trim();
+  const match = raw.match(/^([+-]?)(\d+)(?:\.(\d+))?$/);
+  if (!match) return "0";
+  const sign = match[1] === "-" ? "-" : "";
+  const intRaw = match[2].replace(/^0+(?=\d)/, "");
+  const fracRaw = (match[3] ?? "").slice(0, Math.max(0, maxDecimals)).replace(/0+$/, "");
+  const isZero = intRaw === "0" && fracRaw === "";
+  if (isZero) return "0";
+  const intWithCommas = intRaw.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return fracRaw ? `${sign}${intWithCommas}.${fracRaw}` : `${sign}${intWithCommas}`;
 }
 
 export function formatLatency(ms: number | null | undefined): string {

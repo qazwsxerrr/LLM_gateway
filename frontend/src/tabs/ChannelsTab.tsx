@@ -78,7 +78,8 @@ function getBarVisual(bar: ChannelBar): { color: string; label: string; pillClas
   if (!bar.is_success) {
     return { color: "#c93b4b", label: "失败", pillClass: "pill pill-error" };
   }
-  if (bar.latency_ms > SLOW_THRESHOLD_MS) {
+  const metricMs = bar.ttft_ms ?? bar.latency_ms;
+  if (metricMs > SLOW_THRESHOLD_MS) {
     return { color: "#d98a2b", label: "较慢", pillClass: "pill pill-warning" };
   }
   return { color: "#1f9d63", label: "正常", pillClass: "pill pill-success" };
@@ -184,20 +185,26 @@ export default function ChannelsTab({ refreshKey }: ChannelsTabProps) {
   const rangeRef = useRef<ChannelRange>(range);
   rangeRef.current = range;
   const countdownRef = useRef(AUTO_REFRESH_SEC);
+  const reqSeqRef = useRef(0);
 
   const loadChannels = useCallback(async (targetRange: ChannelRange) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await fetchChannels(targetRange);
+      if (seq !== reqSeqRef.current) return;
       setData(res);
       setDetailItem((prev) =>
         prev ? res.items.find((it) => it.model_name === prev.model_name) ?? prev : null
       );
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError(err instanceof Error ? err.message : "加载渠道状态失败");
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

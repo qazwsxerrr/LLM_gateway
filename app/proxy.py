@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import HTTPException, Request
@@ -18,16 +18,26 @@ from psycopg_pool import AsyncConnectionPool
 from app.billing import (
     SettlementJob,
     SettlementQueue,
+    calc_call_cost_points,
     count_text_tokens,
-    estimate_candidate_inflight_micro,
+    estimate_candidate_inflight_points,
     estimate_fallback_prompt_tokens,
     reserve_inflight,
+    ensure_candidate_budget,
 )
-from app.router_cfg import acquire_rpm_slot, resolve_candidates, resolve_upstream_url
+from app.router_cfg import (
+    acquire_rpm_slot,
+    is_circuit_open,
+    record_circuit_failure,
+    record_circuit_success,
+    resolve_candidates,
+    resolve_upstream_url,
+)
 from app.settings import Settings
 
 _DRAIN_TIMEOUT_SEC = 15.0
 _DRAIN_MAX_BYTES = 262144
+_MAX_LEADING_SSE_BYTES = 65536
 _BACKGROUND_STREAM_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -38,6 +48,23 @@ def _on_background_stream_done(task: asyncio.Task[Any]) -> None:
     exc = task.exception()
     if exc is not None:
         logger.opt(exception=exc).error("Background stream reader failed")
+
+
+async def drain_background_streams(timeout_sec: float = 20.0) -> None:
+    tasks = list(_BACKGROUND_STREAM_TASKS)
+    if not tasks:
+        return
+    done, pending = await asyncio.wait(tasks, timeout=timeout_sec)
+    if pending:
+        logger.warning(
+            "Cancelling {} unfinished background stream readers after {}s shutdown wait",
+            len(pending),
+            timeout_sec,
+        )
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
 
 _USAGE_INDICATOR_KEYS = (
     "prompt_tokens",
@@ -55,6 +82,9 @@ _USAGE_INDICATOR_KEYS = (
     "cache_creation_tokens",
     "reasoning_tokens",
 )
+
+# (prompt_tokens, completion_tokens, cache_read, cache_write, missing_prompt, missing_completion)
+UsageTuple = tuple[int, int, int, int, bool, bool]
 
 
 def _make_gateway_headers(
@@ -74,6 +104,34 @@ def _make_gateway_headers(
     return headers
 
 
+def _classify_http_status(
+    status_code: int,
+) -> Literal["fallback_now", "retryable", "client_error", "ok"]:
+    if status_code in (401, 402, 403, 404):
+        return "fallback_now"
+    if status_code in (408, 429) or status_code >= 500:
+        return "retryable"
+    if 400 <= status_code < 500:
+        return "client_error"
+    return "ok"
+
+
+def _extract_payload_error(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    err = data.get("error")
+    if not err:
+        return None
+    if any(data.get(k) for k in ("choices", "data", "results")):
+        return None
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("detail") or err.get("code") or json.dumps(
+            err, ensure_ascii=False
+        )
+        return str(msg)[:500]
+    return str(err)[:500]
+
+
 def _to_nonneg_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
@@ -83,7 +141,7 @@ def _to_nonneg_int(val: Any) -> int | None:
         return None
 
 
-def extract_usage_from_obj(obj: Any) -> tuple[int, int, int, int] | None:
+def extract_usage_from_obj(obj: Any) -> UsageTuple | None:
     if not isinstance(obj, dict):
         return None
     u = obj.get("usage")
@@ -114,7 +172,11 @@ def extract_usage_from_obj(obj: Any) -> tuple[int, int, int, int] | None:
 
     p_details = u.get("prompt_tokens_details")
     if not isinstance(p_details, dict):
-        p_details = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else None
+        p_details = (
+            u.get("input_tokens_details")
+            if isinstance(u.get("input_tokens_details"), dict)
+            else None
+        )
 
     cache_read: int | None = None
     if p_details is not None:
@@ -148,6 +210,20 @@ def extract_usage_from_obj(obj: Any) -> tuple[int, int, int, int] | None:
                 break
     c_write = cache_write or 0
 
+    prompt_known = raw_prompt is not None or raw_input is not None
+    comp_known = raw_completion is not None or raw_output is not None
+
+    c_tok = 0
+    missing_completion = False
+    if raw_completion is not None:
+        c_tok = raw_completion
+    elif raw_output is not None:
+        c_tok = raw_output
+    else:
+        missing_completion = True
+
+    p_tok = 0
+    missing_prompt = False
     if raw_prompt is not None:
         p_tok = raw_prompt
     elif raw_input is not None:
@@ -162,17 +238,20 @@ def extract_usage_from_obj(obj: Any) -> tuple[int, int, int, int] | None:
         )
         if is_anthropic_flat:
             p_tok = raw_input + c_read + c_write
-    elif raw_total is not None and raw_completion is None and raw_output is None:
-        p_tok = raw_total
     else:
-        p_tok = 0
+        missing_prompt = True
 
-    if raw_completion is not None:
-        c_tok = raw_completion
-    elif raw_output is not None:
-        c_tok = raw_output
-    else:
-        c_tok = 0
+    # Derive missing side from total_tokens only when mathematically unambiguous
+    if missing_prompt and comp_known and raw_total is not None and raw_total >= c_tok:
+        p_tok = raw_total - c_tok
+        missing_prompt = False
+    elif missing_prompt and not comp_known and raw_total is not None:
+        p_tok = raw_total
+        missing_prompt = False
+        missing_completion = False
+    elif missing_completion and prompt_known and raw_total is not None and raw_total >= p_tok:
+        c_tok = raw_total - p_tok
+        missing_completion = False
 
     c_details = u.get("completion_tokens_details")
     if not isinstance(c_details, dict):
@@ -187,25 +266,61 @@ def extract_usage_from_obj(obj: Any) -> tuple[int, int, int, int] | None:
     if reasoning and raw_total is not None and raw_total >= p_tok + c_tok + reasoning:
         c_tok += reasoning
 
-    if p_tok == 0 and c_tok == 0 and c_read == 0 and c_write == 0:
+    if (
+        p_tok == 0
+        and c_tok == 0
+        and c_read == 0
+        and c_write == 0
+        and missing_prompt
+        and missing_completion
+    ):
         return None
-    return p_tok, c_tok, c_read, c_write
+    if p_tok == 0 and c_tok == 0 and c_read == 0 and c_write == 0 and raw_total == 0:
+        return None
+    return p_tok, c_tok, c_read, c_write, missing_prompt, missing_completion
 
 
 def merge_usage_non_zero(
-    prev: tuple[int, int, int, int] | None,
-    incoming: tuple[int, int, int, int] | None,
-) -> tuple[int, int, int, int] | None:
+    prev: UsageTuple | None,
+    incoming: UsageTuple | None,
+) -> UsageTuple | None:
     if incoming is None:
         return prev
     if prev is None:
         return incoming
-    return (
-        incoming[0] if incoming[0] > 0 else prev[0],
-        incoming[1] if incoming[1] > 0 else prev[1],
-        incoming[2] if incoming[2] > 0 else prev[2],
-        incoming[3] if incoming[3] > 0 else prev[3],
-    )
+
+    p_tok = prev[0] if (incoming[4] or (incoming[0] == 0 and prev[0] > 0)) else incoming[0]
+    c_tok = prev[1] if (incoming[5] or (incoming[1] == 0 and prev[1] > 0)) else incoming[1]
+    c_read = incoming[2] if incoming[2] > 0 else prev[2]
+    c_write = incoming[3] if incoming[3] > 0 else prev[3]
+    missing_prompt = prev[4] and incoming[4]
+    missing_completion = prev[5] and incoming[5]
+    return p_tok, c_tok, c_read, c_write, missing_prompt, missing_completion
+
+
+def _estimate_completion_tokens_from_data(data: Any) -> int:
+    if not isinstance(data, dict):
+        return 0
+    parts: list[str] = []
+    for choice in data.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        msg = choice.get("message")
+        if isinstance(msg, dict):
+            for key in ("content", "reasoning_content"):
+                val = msg.get(key)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+            for tc in msg.get("tool_calls") or []:
+                fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
+                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                    parts.append(fn["arguments"])
+            fc = msg.get("function_call")
+            if isinstance(fc, dict) and isinstance(fc.get("arguments"), str) and fc["arguments"]:
+                parts.append(fc["arguments"])
+        elif isinstance(choice.get("text"), str):
+            parts.append(choice["text"])
+    return count_text_tokens("".join(parts)) if parts else 0
 
 
 def _extract_non_stream_usage(
@@ -216,51 +331,40 @@ def _extract_non_stream_usage(
 ) -> tuple[int, int, int, int, str]:
     extracted = extract_usage_from_obj(data)
     if extracted is not None:
-        return extracted[0], extracted[1], extracted[2], extracted[3], "upstream"
+        p_tok, c_tok, c_read, c_write, missing_p, missing_c = extracted
+        used_fallback = False
+        if missing_p and model_cfg["billing_mode"] != "per_call":
+            p_tok = estimate_fallback_prompt_tokens(model_cfg["endpoint_type"], payload, raw_body_len)
+            used_fallback = True
+        if missing_c and model_cfg["endpoint_type"] == "chat" and model_cfg["billing_mode"] != "per_call":
+            c_tok = _estimate_completion_tokens_from_data(data)
+            used_fallback = True
+        return p_tok, c_tok, c_read, c_write, ("tiktoken_fallback" if used_fallback else "upstream")
 
     if model_cfg["billing_mode"] == "per_call":
         return 0, 0, 0, 0, "upstream"
 
     p_tok = estimate_fallback_prompt_tokens(model_cfg["endpoint_type"], payload, raw_body_len)
-    c_tok = 0
-    if model_cfg["endpoint_type"] == "chat" and isinstance(data, dict):
-        parts: list[str] = []
-        for choice in data.get("choices") or []:
-            if not isinstance(choice, dict):
-                continue
-            msg = choice.get("message")
-            if isinstance(msg, dict):
-                for key in ("content", "reasoning_content"):
-                    val = msg.get(key)
-                    if isinstance(val, str) and val:
-                        parts.append(val)
-                for tc in msg.get("tool_calls") or []:
-                    fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
-                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
-                        parts.append(fn["arguments"])
-                fc = msg.get("function_call")
-                if isinstance(fc, dict) and isinstance(fc.get("arguments"), str) and fc["arguments"]:
-                    parts.append(fc["arguments"])
-            elif isinstance(choice.get("text"), str):
-                parts.append(choice["text"])
-        if parts:
-            c_tok = count_text_tokens("".join(parts))
-
+    c_tok = _estimate_completion_tokens_from_data(data) if model_cfg["endpoint_type"] == "chat" else 0
     return p_tok, c_tok, 0, 0, "tiktoken_fallback"
 
 
 @dataclass
 class _SseParseState:
     saw_data_line: bool = False
+    saw_valid_event: bool = False
     saw_done: bool = False
     saw_usage: bool = False
     saw_finish_reason: bool = False
-    upstream_usage: tuple[int, int, int, int] | None = None
+    first_error_msg: str | None = None
+    upstream_usage: UsageTuple | None = None
     collected_parts: list[str] = field(default_factory=list)
 
 
 def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
     line = raw_line.strip()
+    if not line or line.startswith(":"):
+        return
     if not line.startswith("data:"):
         return
     payload_str = line[5:].strip()
@@ -273,8 +377,22 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
     try:
         obj = json.loads(payload_str)
     except json.JSONDecodeError:
+        state.saw_valid_event = True
         return
     if not isinstance(obj, dict):
+        state.saw_valid_event = True
+        return
+
+    err_msg = _extract_payload_error(obj)
+    if err_msg is not None:
+        if state.first_error_msg is None:
+            state.first_error_msg = err_msg
+        return
+
+    state.saw_valid_event = True
+    if obj.get("type") == "error":
+        if state.first_error_msg is None:
+            state.first_error_msg = str(obj.get("message") or obj)[:500]
         return
 
     extracted = extract_usage_from_obj(obj)
@@ -328,6 +446,7 @@ def _prepare_upstream_payload(
 async def record_channel_call(
     pool: AsyncConnectionPool,
     *,
+    request_id: str | None = None,
     model_name: str,
     is_success: bool,
     http_status: int | None,
@@ -340,10 +459,11 @@ async def record_channel_call(
             await cur.execute(
                 """
                 INSERT INTO llm_channel_log (
-                    model_name, is_success, http_status, ttft_ms, latency_ms, error_msg
-                ) VALUES (%s, %s, %s, %s, %s, %s)
+                    request_id, model_name, is_success, http_status, ttft_ms, latency_ms, error_msg
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
+                    request_id,
                     model_name,
                     bool(is_success),
                     int(http_status) if http_status is not None else None,
@@ -353,6 +473,17 @@ async def record_channel_call(
                 ),
             )
         await conn.commit()
+
+
+async def _safe_record_channel_call(pool: AsyncConnectionPool, **kwargs: Any) -> None:
+    try:
+        await record_channel_call(pool, **kwargs)
+    except Exception:
+        logger.exception(
+            "Channel telemetry write failed (isolated from billing) model={} request_id={}",
+            kwargs.get("model_name"),
+            kwargs.get("request_id"),
+        )
 
 
 async def proxy_request(
@@ -380,13 +511,22 @@ async def proxy_request(
         expected_endpoint_type=expected_endpoint_type,
     )
 
-    streaming = bool(allow_stream and payload.get("stream") is True)
-    estimates = [estimate_candidate_inflight_micro(c, payload, raw_body_len) for c in candidates]
-    estimate_micro = max(e[0] for e in estimates)
-    units = estimates[0][1]
-    is_fixed_call_price = all(c["billing_mode"] == "per_call" for c in candidates)
+    original_primary_name = candidates[0]["model_name"]
+    if len(candidates) > 1:
+        healthy: list[dict[str, Any]] = []
+        for c in candidates:
+            if not await is_circuit_open(redis, c["model_name"]):
+                healthy.append(c)
+        if healthy:
+            candidates = healthy
 
+    streaming = bool(allow_stream and payload.get("stream") is True)
+    estimates = [estimate_candidate_inflight_points(c, payload, raw_body_len) for c in candidates]
     primary_cfg = candidates[0]
+    primary_est = estimates[0][0]
+    units = estimates[0][1]
+    is_primary_fixed = primary_cfg["billing_mode"] == "per_call"
+
     request_id = f"req_{uuid.uuid4().hex}"
     key_name = str(user.get("api_key_name") or "")
     t0 = time.perf_counter()
@@ -396,8 +536,8 @@ async def proxy_request(
         redis,
         request_id=request_id,
         user=user,
-        estimate_micro=estimate_micro,
-        is_fixed_call_price=is_fixed_call_price,
+        estimate_points=primary_est,
+        is_fixed_call_price=is_primary_fixed,
     )
 
     try:
@@ -407,20 +547,54 @@ async def proxy_request(
         last_used_fb = False
 
         for idx, cfg in enumerate(candidates):
-            used_fb = idx > 0
+            used_fb = idx > 0 or cfg["model_name"] != original_primary_name
             last_model = cfg["model_name"]
             last_used_fb = used_fb
 
-            if not await acquire_rpm_slot(redis, cfg["model_name"], int(cfg["rpm_limit"])):
-                last_status = 429
-                last_error = f"Model '{cfg['model_name']}' exceeded RPM limit ({cfg['rpm_limit']}/min)"
-                logger.warning(
-                    "RPM limit exceeded for model={} request_id={} candidate_idx={}",
-                    cfg["model_name"],
-                    request_id,
-                    idx,
-                )
-                continue
+            # Re-verify exact budget before dispatching to a per_call candidate (prevents mixed-group overdraft)
+            if cfg["billing_mode"] == "per_call":
+                exact_call_cost = calc_call_cost_points(units, cfg["call_points"])
+                try:
+                    await ensure_candidate_budget(
+                        pool,
+                        redis,
+                        reservation=reservation,
+                        user_id=user["user_id"],
+                        required_points=exact_call_cost,
+                        is_fixed_call_price=True,
+                    )
+                except HTTPException as exc:
+                    await settlement_queue.submit(
+                        SettlementJob(
+                            request_id=request_id,
+                            user_id=user["user_id"],
+                            key_name=key_name,
+                            requested_model=requested_model,
+                            actual_model=cfg["model_name"],
+                            used_fallback=used_fb,
+                            endpoint_type=cfg["endpoint_type"],
+                            status="failed",
+                            http_status=exc.status_code,
+                            latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            error_msg=str(exc.detail),
+                            reservation=reservation,
+                        )
+                    )
+                    raise
+            elif idx > 0:
+                cand_est, _ = estimates[idx]
+                if cand_est > reservation.estimate_points:
+                    try:
+                        await ensure_candidate_budget(
+                            pool,
+                            redis,
+                            reservation=reservation,
+                            user_id=user["user_id"],
+                            required_points=cand_est,
+                            is_fixed_call_price=False,
+                        )
+                    except HTTPException:
+                        continue
 
             api_key = settings.resolve_api_key(cfg["api_key_env"])
             headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -435,6 +609,18 @@ async def proxy_request(
             timeout_sec = float(cfg.get("timeout_sec") or 30.0)
 
             for attempt in range(max_retries + 1):
+                if not await acquire_rpm_slot(redis, cfg["model_name"], int(cfg["rpm_limit"])):
+                    last_status = 429
+                    last_error = f"Model '{cfg['model_name']}' exceeded RPM limit ({cfg['rpm_limit']}/min)"
+                    logger.warning(
+                        "RPM limit exceeded for model={} request_id={} candidate_idx={} attempt={}",
+                        cfg["model_name"],
+                        request_id,
+                        idx,
+                        attempt,
+                    )
+                    break
+
                 attempt_t0 = time.perf_counter()
 
                 if streaming:
@@ -458,8 +644,10 @@ async def proxy_request(
                             attempt,
                             last_error,
                         )
-                        await record_channel_call(
+                        await record_circuit_failure(redis, cfg["model_name"])
+                        await _safe_record_channel_call(
                             pool,
+                            request_id=request_id,
                             model_name=cfg["model_name"],
                             is_success=False,
                             http_status=None,
@@ -472,8 +660,9 @@ async def proxy_request(
                         continue
 
                     status_code = resp.status_code
+                    cls = _classify_http_status(status_code)
 
-                    if status_code in (401, 402, 403, 404):
+                    if cls in ("fallback_now", "retryable"):
                         try:
                             raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:500]
                         except httpx.RequestError as exc:
@@ -482,45 +671,25 @@ async def proxy_request(
                             await resp.aclose()
                         attempt_ms = max(0, int(round((time.perf_counter() - attempt_t0) * 1000.0)))
                         err_msg = raw_err or f"Upstream HTTP {status_code}"
-                        last_status = 502
-                        last_error = f"Upstream HTTP {status_code}: {err_msg}"
-                        logger.warning(
-                            "Upstream auth/route/quota error model={} status={} err={}",
-                            cfg["model_name"],
-                            status_code,
-                            err_msg,
+                        last_status = 502 if cls == "fallback_now" else status_code
+                        last_error = (
+                            f"Upstream HTTP {status_code}: {err_msg}"
+                            if cls == "fallback_now"
+                            else err_msg
                         )
-                        await record_channel_call(
-                            pool,
-                            model_name=cfg["model_name"],
-                            is_success=False,
-                            http_status=status_code,
-                            ttft_ms=None,
-                            latency_ms=attempt_ms,
-                            error_msg=err_msg,
-                        )
-                        break
-
-                    if status_code in (408, 429) or status_code >= 500:
-                        try:
-                            raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                        except httpx.RequestError as exc:
-                            raw_err = f"{type(exc).__name__}: {exc}"
-                        finally:
-                            await resp.aclose()
-                        attempt_ms = max(0, int(round((time.perf_counter() - attempt_t0) * 1000.0)))
-                        err_msg = raw_err or f"Upstream HTTP {status_code}"
-                        last_status = status_code
-                        last_error = err_msg
                         logger.warning(
-                            "Upstream retryable error model={} status={} attempt={} err={}",
+                            "Upstream {} model={} status={} attempt={} err={}",
+                            cls,
                             cfg["model_name"],
                             status_code,
                             attempt,
                             err_msg,
                         )
-                        await record_channel_call(
+                        if status_code != 429:
+                            await record_circuit_failure(redis, cfg["model_name"])
+                        await _safe_record_channel_call(
                             pool,
+                            request_id=request_id,
                             model_name=cfg["model_name"],
                             is_success=False,
                             http_status=status_code,
@@ -528,11 +697,13 @@ async def proxy_request(
                             latency_ms=attempt_ms,
                             error_msg=err_msg,
                         )
+                        if cls == "fallback_now":
+                            break
                         if attempt < max_retries:
                             await asyncio.sleep(0.15 * (attempt + 1))
                         continue
 
-                    if 400 <= status_code < 500:
+                    if cls == "client_error":
                         media_type = resp.headers.get("content-type", "application/json")
                         try:
                             raw_body = await resp.aread()
@@ -561,56 +732,89 @@ async def proxy_request(
                             headers=_make_gateway_headers(request_id, cfg["model_name"], used_fb),
                         )
 
+                    # Read leading bytes until we observe a valid SSE data event (skipping comments/heartbeats)
                     raw_iter = resp.aiter_bytes()
-                    first_chunk = b""
+                    state = _SseParseState()
+                    decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+                    line_buf = ""
+                    buffered_chunks: list[bytes] = []
+                    leading_bytes = 0
+                    first_read_err: str | None = None
+                    first_read_exc_status = 502
+
                     try:
                         async for chunk in raw_iter:
-                            if chunk:
-                                first_chunk = chunk
+                            if not chunk:
+                                continue
+                            buffered_chunks.append(chunk)
+                            leading_bytes += len(chunk)
+                            line_buf += decoder.decode(chunk)
+                            while "\n" in line_buf:
+                                line, line_buf = line_buf.split("\n", 1)
+                                _parse_sse_line(line, state)
+                            if (
+                                state.saw_valid_event
+                                or state.first_error_msg is not None
+                                or state.saw_done
+                            ):
+                                break
+                            if leading_bytes > _MAX_LEADING_SSE_BYTES:
+                                first_read_err = "Exceeded leading SSE comment limit"
                                 break
                     except httpx.RequestError as exc:
-                        await resp.aclose()
-                        attempt_ms = max(0, int(round((time.perf_counter() - attempt_t0) * 1000.0)))
-                        last_status = 504 if isinstance(exc, httpx.TimeoutException) else 502
-                        last_error = f"{type(exc).__name__}: {exc}"
-                        logger.warning(
-                            "Upstream stream first-chunk error model={} attempt={} err={}",
-                            cfg["model_name"],
-                            attempt,
-                            last_error,
+                        first_read_exc_status = (
+                            504 if isinstance(exc, httpx.TimeoutException) else 502
                         )
-                        await record_channel_call(
-                            pool,
-                            model_name=cfg["model_name"],
-                            is_success=False,
-                            http_status=None,
-                            ttft_ms=None,
-                            latency_ms=attempt_ms,
-                            error_msg=last_error,
-                        )
-                        if attempt < max_retries:
-                            await asyncio.sleep(0.15 * (attempt + 1))
-                        continue
+                        first_read_err = f"{type(exc).__name__}: {exc}"
 
-                    if not first_chunk:
+                    if first_read_err is None and not (
+                        state.saw_valid_event
+                        or state.first_error_msg is not None
+                        or state.saw_done
+                    ):
+                        # EOF before newline: flush remaining buffered text
+                        tail = decoder.decode(b"", final=True)
+                        if tail:
+                            line_buf += tail
+                        if line_buf.strip():
+                            _parse_sse_line(line_buf, state)
+                            line_buf = ""
+
+                    invalid_stream_reason: str | None = first_read_err
+                    if invalid_stream_reason is None:
+                        if state.first_error_msg is not None and not state.saw_valid_event:
+                            invalid_stream_reason = f"SSE error event: {state.first_error_msg}"
+                        elif not state.saw_valid_event and state.saw_done:
+                            invalid_stream_reason = "SSE stream returned [DONE] without content"
+                        elif not state.saw_valid_event:
+                            invalid_stream_reason = (
+                                "SSE heartbeat-only stream EOF"
+                                if buffered_chunks
+                                else "Empty HTTP 200 stream"
+                            )
+
+                    if invalid_stream_reason is not None:
                         await resp.aclose()
                         attempt_ms = max(0, int(round((time.perf_counter() - attempt_t0) * 1000.0)))
-                        last_status = 502
-                        last_error = "Empty HTTP 200 stream"
+                        last_status = first_read_exc_status
+                        last_error = invalid_stream_reason
                         logger.warning(
-                            "Upstream returned empty stream model={} status={} attempt={}",
+                            "Upstream invalid stream model={} status={} attempt={} err={}",
                             cfg["model_name"],
                             status_code,
                             attempt,
+                            invalid_stream_reason,
                         )
-                        await record_channel_call(
+                        await record_circuit_failure(redis, cfg["model_name"])
+                        await _safe_record_channel_call(
                             pool,
+                            request_id=request_id,
                             model_name=cfg["model_name"],
                             is_success=False,
-                            http_status=status_code,
+                            http_status=None if first_read_err else status_code,
                             ttft_ms=None,
                             latency_ms=attempt_ms,
-                            error_msg=last_error,
+                            error_msg=invalid_stream_reason,
                         )
                         if attempt < max_retries:
                             await asyncio.sleep(0.15 * (attempt + 1))
@@ -624,7 +828,6 @@ async def proxy_request(
                     active_attempt_t0 = attempt_t0
 
                     chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=32)
-                    chunk_queue.put_nowait(first_chunk)
                     disconnect_event = asyncio.Event()
                     client_disconnected = False
 
@@ -660,9 +863,7 @@ async def proxy_request(
                             raise
 
                     async def _upstream_reader() -> None:
-                        state = _SseParseState()
-                        decoder = codecs.getincrementaldecoder("utf-8")("ignore")
-                        line_buf = ""
+                        nonlocal line_buf
                         stream_error: str | None = None
                         disc_task = asyncio.create_task(disconnect_event.wait())
                         pending_next: asyncio.Task[bytes | None] | None = None
@@ -675,9 +876,7 @@ async def proxy_request(
                                 _parse_sse_line(line, state)
 
                         try:
-                            _feed_chunk(first_chunk)
-
-                            while not disconnect_event.is_set():
+                            while not disconnect_event.is_set() and not state.saw_done:
                                 next_task: asyncio.Task[bytes | None] = asyncio.create_task(
                                     anext(raw_iter, None)
                                 )
@@ -768,7 +967,6 @@ async def proxy_request(
                             await asyncio.gather(disc_task, return_exceptions=True)
 
                             try:
-                                reservation.stop_renewal()
                                 try:
                                     await active_resp.aclose()
                                 except Exception:
@@ -782,8 +980,27 @@ async def proxy_request(
                                     line_buf = ""
 
                                 if state.upstream_usage is not None:
-                                    p_tok, c_tok, c_read, c_write = state.upstream_usage
-                                    u_src = "upstream"
+                                    p_tok, c_tok, c_read, c_write, miss_p, miss_c = (
+                                        state.upstream_usage
+                                    )
+                                    used_fb_tok = False
+                                    if miss_p and active_cfg["billing_mode"] != "per_call":
+                                        p_tok = estimate_fallback_prompt_tokens(
+                                            active_cfg["endpoint_type"], payload, raw_body_len
+                                        )
+                                        used_fb_tok = True
+                                    if (
+                                        miss_c
+                                        and active_cfg["endpoint_type"] == "chat"
+                                        and active_cfg["billing_mode"] != "per_call"
+                                    ):
+                                        c_tok = (
+                                            count_text_tokens("".join(state.collected_parts))
+                                            if state.collected_parts
+                                            else 0
+                                        )
+                                        used_fb_tok = True
+                                    u_src = "tiktoken_fallback" if used_fb_tok else "upstream"
                                 elif active_cfg["billing_mode"] == "per_call":
                                     p_tok, c_tok, c_read, c_write, u_src = 0, 0, 0, 0, "upstream"
                                 else:
@@ -800,6 +1017,7 @@ async def proxy_request(
 
                                 is_truncated = (not client_disconnected) and (
                                     stream_error is not None
+                                    or state.first_error_msg is not None
                                     or (
                                         state.saw_data_line
                                         and not (
@@ -813,9 +1031,13 @@ async def proxy_request(
                                     stream_error
                                     if stream_error is not None
                                     else (
-                                        "Stream truncated before completion"
-                                        if is_truncated
-                                        else None
+                                        f"SSE error event: {state.first_error_msg}"
+                                        if state.first_error_msg is not None
+                                        else (
+                                            "Stream truncated before completion"
+                                            if is_truncated
+                                            else None
+                                        )
                                     )
                                 )
 
@@ -824,26 +1046,16 @@ async def proxy_request(
                                     active_ttft_ms,
                                     int(round((time.perf_counter() - active_attempt_t0) * 1000.0)),
                                 )
-                                await record_channel_call(
-                                    pool,
-                                    model_name=active_cfg["model_name"],
-                                    is_success=not is_truncated,
-                                    http_status=active_resp.status_code,
-                                    ttft_ms=active_ttft_ms,
-                                    latency_ms=hop_ms,
-                                    error_msg=channel_err,
-                                )
+
+                                # Settlement ALWAYS runs before channel telemetry
                                 await settlement_queue.submit(
-                                    SettlementJob(
+                                    SettlementJob.from_model_cfg(
                                         request_id=request_id,
                                         user_id=user["user_id"],
                                         key_name=key_name,
                                         requested_model=requested_model,
-                                        actual_model=active_cfg["model_name"],
-                                        used_fallback=active_used_fb,
-                                        endpoint_type=active_cfg["endpoint_type"],
-                                        status="settled",
                                         actual_model_cfg=active_cfg,
+                                        used_fallback=active_used_fb,
                                         prompt_tokens=p_tok,
                                         cached_tokens=c_read,
                                         cache_write_tokens=c_write,
@@ -856,6 +1068,22 @@ async def proxy_request(
                                         reservation=reservation,
                                     )
                                 )
+
+                                if is_truncated:
+                                    await record_circuit_failure(redis, active_cfg["model_name"])
+                                else:
+                                    await record_circuit_success(redis, active_cfg["model_name"])
+
+                                await _safe_record_channel_call(
+                                    pool,
+                                    request_id=request_id,
+                                    model_name=active_cfg["model_name"],
+                                    is_success=not is_truncated,
+                                    http_status=active_resp.status_code,
+                                    ttft_ms=active_ttft_ms,
+                                    latency_ms=hop_ms,
+                                    error_msg=channel_err,
+                                )
                             finally:
                                 await reservation.close_if_not_handed_off()
                                 await _enqueue_item(None)
@@ -864,10 +1092,14 @@ async def proxy_request(
                     _BACKGROUND_STREAM_TASKS.add(reader_task)
                     reader_task.add_done_callback(_on_background_stream_done)
 
+                    initial_chunks = list(buffered_chunks)
+
                     async def sse_stream() -> AsyncIterator[bytes]:
                         nonlocal client_disconnected
                         reached_eof = False
                         try:
+                            for initial in initial_chunks:
+                                yield initial
                             while True:
                                 item = await chunk_queue.get()
                                 if item is None:
@@ -909,8 +1141,10 @@ async def proxy_request(
                         attempt,
                         last_error,
                     )
-                    await record_channel_call(
+                    await record_circuit_failure(redis, cfg["model_name"])
+                    await _safe_record_channel_call(
                         pool,
+                        request_id=request_id,
                         model_name=cfg["model_name"],
                         is_success=False,
                         http_status=None,
@@ -924,41 +1158,29 @@ async def proxy_request(
 
                 attempt_ms = max(0, int(round((time.perf_counter() - attempt_t0) * 1000.0)))
                 status_code = resp.status_code
+                cls = _classify_http_status(status_code)
 
-                if status_code in (401, 402, 403, 404):
+                if cls in ("fallback_now", "retryable"):
                     err_msg = resp.text[:500] or f"Upstream HTTP {status_code}"
-                    last_status = 502
-                    last_error = f"Upstream HTTP {status_code}: {err_msg}"
-                    logger.warning(
-                        "Upstream auth/route/quota error model={} status={} err={}",
-                        cfg["model_name"],
-                        status_code,
-                        err_msg,
+                    last_status = 502 if cls == "fallback_now" else status_code
+                    last_error = (
+                        f"Upstream HTTP {status_code}: {err_msg}"
+                        if cls == "fallback_now"
+                        else err_msg
                     )
-                    await record_channel_call(
-                        pool,
-                        model_name=cfg["model_name"],
-                        is_success=False,
-                        http_status=status_code,
-                        ttft_ms=None,
-                        latency_ms=attempt_ms,
-                        error_msg=err_msg,
-                    )
-                    break
-
-                if status_code in (408, 429) or status_code >= 500:
-                    err_msg = resp.text[:500] or f"Upstream HTTP {status_code}"
-                    last_status = status_code
-                    last_error = err_msg
                     logger.warning(
-                        "Upstream retryable error model={} status={} attempt={} err={}",
+                        "Upstream {} model={} status={} attempt={} err={}",
+                        cls,
                         cfg["model_name"],
                         status_code,
                         attempt,
                         err_msg,
                     )
-                    await record_channel_call(
+                    if status_code != 429:
+                        await record_circuit_failure(redis, cfg["model_name"])
+                    await _safe_record_channel_call(
                         pool,
+                        request_id=request_id,
                         model_name=cfg["model_name"],
                         is_success=False,
                         http_status=status_code,
@@ -966,11 +1188,13 @@ async def proxy_request(
                         latency_ms=attempt_ms,
                         error_msg=err_msg,
                     )
+                    if cls == "fallback_now":
+                        break
                     if attempt < max_retries:
                         await asyncio.sleep(0.15 * (attempt + 1))
                     continue
 
-                if 400 <= status_code < 500:
+                if cls == "client_error":
                     await settlement_queue.submit(
                         SettlementJob(
                             request_id=request_id,
@@ -994,33 +1218,58 @@ async def proxy_request(
                         headers=_make_gateway_headers(request_id, cfg["model_name"], used_fb),
                     )
 
-                try:
-                    data = resp.json()
-                except ValueError:
+                # Guard against fake-200 empty or error payloads
+                if not resp.content.strip():
+                    fake_err = "Empty HTTP 200 response"
                     data = None
+                else:
+                    try:
+                        data = resp.json()
+                        fake_err = _extract_payload_error(data)
+                    except ValueError:
+                        data = None
+                        fake_err = (
+                            "Invalid JSON in HTTP 200 response"
+                            if route_kind in ("chat", "embeddings", "rerank", "images_generations")
+                            else None
+                        )
+
+                if fake_err is not None:
+                    last_status = 502
+                    last_error = fake_err
+                    logger.warning(
+                        "Upstream fake-200 rejected model={} status={} attempt={} err={}",
+                        cfg["model_name"],
+                        status_code,
+                        attempt,
+                        fake_err,
+                    )
+                    await record_circuit_failure(redis, cfg["model_name"])
+                    await _safe_record_channel_call(
+                        pool,
+                        request_id=request_id,
+                        model_name=cfg["model_name"],
+                        is_success=False,
+                        http_status=status_code,
+                        ttft_ms=None,
+                        latency_ms=attempt_ms,
+                        error_msg=fake_err,
+                    )
+                    if attempt < max_retries:
+                        await asyncio.sleep(0.15 * (attempt + 1))
+                    continue
 
                 p_tok, c_tok, c_read, c_write, u_src = _extract_non_stream_usage(
                     cfg, data, payload, raw_body_len
                 )
-                await record_channel_call(
-                    pool,
-                    model_name=cfg["model_name"],
-                    is_success=True,
-                    http_status=status_code,
-                    ttft_ms=None,
-                    latency_ms=attempt_ms,
-                )
                 await settlement_queue.submit(
-                    SettlementJob(
+                    SettlementJob.from_model_cfg(
                         request_id=request_id,
                         user_id=user["user_id"],
                         key_name=key_name,
                         requested_model=requested_model,
-                        actual_model=cfg["model_name"],
-                        used_fallback=used_fb,
-                        endpoint_type=cfg["endpoint_type"],
-                        status="settled",
                         actual_model_cfg=cfg,
+                        used_fallback=used_fb,
                         prompt_tokens=p_tok,
                         cached_tokens=c_read,
                         cache_write_tokens=c_write,
@@ -1031,6 +1280,16 @@ async def proxy_request(
                         latency_ms=(time.perf_counter() - t0) * 1000.0,
                         reservation=reservation,
                     )
+                )
+                await record_circuit_success(redis, cfg["model_name"])
+                await _safe_record_channel_call(
+                    pool,
+                    request_id=request_id,
+                    model_name=cfg["model_name"],
+                    is_success=True,
+                    http_status=status_code,
+                    ttft_ms=None,
+                    latency_ms=attempt_ms,
                 )
 
                 gw_headers = _make_gateway_headers(request_id, cfg["model_name"], used_fb)

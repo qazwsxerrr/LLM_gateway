@@ -25,6 +25,13 @@ class Settings(BaseSettings):
     GATEWAY_PORT: int = 8010
     ADMIN_API_TOKEN: str = ""
     UPSTREAM_TRUST_ENV: bool = False
+    CORS_ALLOW_ORIGINS: str = (
+        "http://127.0.0.1:8010,http://localhost:8010,"
+        "http://127.0.0.1:5174,http://localhost:5174"
+    )
+
+    def cors_origins_list(self) -> list[str]:
+        return [item.strip() for item in self.CORS_ALLOW_ORIGINS.split(",") if item.strip()]
 
     SILICONFLOW_BASE_URL: str = "https://api.siliconflow.cn/v1"
     SILICONFLOW_API_KEY: str = ""

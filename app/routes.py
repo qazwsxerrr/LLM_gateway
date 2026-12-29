@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.auth import generate_api_key, require_admin, require_user
 from app.billing import (
-    get_users_inflight_micro,
-    micro_to_points,
-    points_to_micro,
+    _redis_int_to_points,
+    bump_balance_version,
+    format_points_str,
+    get_users_inflight_points,
+    quantize_points,
+    to_decimal_points,
     today_local_start,
     today_ymd,
 )
@@ -21,6 +25,7 @@ from app.router_cfg import (
     get_models_map,
     get_route_groups_map,
     invalidate_routing_cache,
+    list_route_group_candidate_names,
     parse_schedule_window,
 )
 
@@ -32,6 +37,8 @@ _CHANNEL_RANGE_MINUTES: dict[str, int] = {
     "7d": 7 * 24 * 60,
     "30d": 30 * 24 * 60,
 }
+
+_MAX_ABS_POINTS = Decimal("9999999999999999.99999999")
 
 
 def _iso(dt: Any) -> str:
@@ -48,8 +55,19 @@ def _extract_host(url: str) -> str:
     return parsed.netloc or parsed.path or raw
 
 
+def _parse_points_input(val: Any, *, allow_negative: bool = False) -> Decimal:
+    dec = to_decimal_points(val)
+    if not allow_negative and dec < 0:
+        raise ValueError("Points value must be >= 0")
+    if abs(dec) > _MAX_ABS_POINTS:
+        raise ValueError("Points value exceeds NUMERIC(24,8) range")
+    exp = dec.as_tuple().exponent
+    if isinstance(exp, int) and exp < -8 and dec != quantize_points(dec):
+        raise ValueError("Points value supports at most 8 decimal places")
+    return quantize_points(dec)
+
+
 def _serialize_model(row: dict[str, Any]) -> dict[str, Any]:
-    call_micro = int(row["call_price_micro"])
     return {
         "model_name": row["model_name"],
         "upstream_model": row["upstream_model"],
@@ -57,12 +75,11 @@ def _serialize_model(row: dict[str, Any]) -> dict[str, Any]:
         "upstream_url": row["upstream_url"],
         "api_key_env": row["api_key_env"],
         "billing_mode": row["billing_mode"],
-        "input_points_per_1m": int(row["input_points_per_1m"]),
-        "output_points_per_1m": int(row["output_points_per_1m"]),
-        "cache_points_per_1m": int(row.get("cache_points_per_1m") or 0),
-        "cache_write_points_per_1m": int(row.get("cache_write_points_per_1m") or 0),
-        "call_price_micro": call_micro,
-        "call_points": micro_to_points(call_micro),
+        "input_points_per_1m": format_points_str(row["input_points_per_1m"]),
+        "output_points_per_1m": format_points_str(row["output_points_per_1m"]),
+        "cache_points_per_1m": format_points_str(row.get("cache_points_per_1m") or 0),
+        "cache_write_points_per_1m": format_points_str(row.get("cache_write_points_per_1m") or 0),
+        "call_points": format_points_str(row.get("call_points") or 0),
         "default_max_tokens": int(row["default_max_tokens"]),
         "rpm_limit": int(row["rpm_limit"]),
         "timeout_sec": float(row["timeout_sec"]),
@@ -97,6 +114,19 @@ def _serialize_api_key(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _serialize_ledger(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "user_id": row["user_id"],
+        "idempotency_key": row["idempotency_key"],
+        "delta_points": format_points_str(row["delta_points"]),
+        "balance_after_points": format_points_str(row["balance_after_points"]),
+        "reason": row["reason"],
+        "operator": row["operator"],
+        "created_at": _iso(row["created_at"]),
+    }
+
+
 async def _read_json_object(request: Request) -> dict[str, Any]:
     try:
         body = await request.json()
@@ -118,20 +148,12 @@ async def list_v1_models(request: Request, user: dict[str, Any] = Depends(requir
     route_groups = await get_route_groups_map(pool)
     models = await get_models_map(pool)
     data: list[dict[str, Any]] = []
+    now = datetime.now()
 
     for grp in route_groups.values():
         if not grp["is_enabled"]:
             continue
-        candidate_names: list[str] = []
-        for raw_name in [
-            grp.get("schedule_primary_model") or "",
-            grp.get("primary_model") or "",
-            *(grp.get("fallback_models") or []),
-        ]:
-            name = raw_name.strip()
-            if name and name not in candidate_names:
-                candidate_names.append(name)
-
+        candidate_names = list_route_group_candidate_names(grp, now=now)
         has_accessible = any(
             name in models
             and models[name]["is_enabled"]
@@ -277,18 +299,38 @@ class ModelUpsertPayload(BaseModel):
     upstream_url: str = Field(..., min_length=1)
     api_key_env: str = ""
     billing_mode: Literal["per_token", "per_call"] = "per_token"
-    input_points_per_1m: int = Field(default=0, ge=0)
-    output_points_per_1m: int = Field(default=0, ge=0)
-    cache_points_per_1m: int = Field(default=0, ge=0)
-    cache_write_points_per_1m: int = Field(default=0, ge=0)
-    call_points: float | None = None
-    call_price_micro: int | None = None
+    input_points_per_1m: Decimal = Decimal("0")
+    output_points_per_1m: Decimal = Decimal("0")
+    cache_points_per_1m: Decimal = Decimal("0")
+    cache_write_points_per_1m: Decimal = Decimal("0")
+    call_points: Decimal = Decimal("0")
     default_max_tokens: int = Field(default=2048, ge=1)
     rpm_limit: int = Field(default=120, ge=0)
     timeout_sec: float = Field(default=30.0, gt=0)
     max_retries: int = Field(default=0, ge=0, le=10)
-    allowed_tiers: list[Literal["basic", "pro"]] = Field(default_factory=lambda: ["basic", "pro"])
+    allowed_tiers: list[Literal["basic", "pro"]] = Field(
+        default_factory=lambda: ["basic", "pro"],
+        min_length=1,
+    )
     is_enabled: bool = True
+
+    @field_validator(
+        "input_points_per_1m",
+        "output_points_per_1m",
+        "cache_points_per_1m",
+        "cache_write_points_per_1m",
+        "call_points",
+        mode="before",
+    )
+    @classmethod
+    def _validate_nonneg_points(cls, v: Any) -> Decimal:
+        return _parse_points_input(v, allow_negative=False)
+
+
+class EnabledPatchPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    is_enabled: bool
 
 
 class RouteGroupUpsertPayload(BaseModel):
@@ -303,16 +345,51 @@ class RouteGroupUpsertPayload(BaseModel):
     is_enabled: bool = True
 
 
-class UserUpsertPayload(BaseModel):
+class UserCreatePayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     user_id: str = Field(..., min_length=1)
+    display_name: str = ""
+    tier: Literal["basic", "pro"] = "basic"
+    initial_balance_points: Decimal = Decimal("0")
+    daily_limit_points: Decimal = Decimal("50000")
+    alert_5m_tokens: int = Field(default=100_000, ge=0)
+    is_enabled: bool = True
+
+    @field_validator("initial_balance_points", "daily_limit_points", mode="before")
+    @classmethod
+    def _validate_nonneg_points(cls, v: Any) -> Decimal:
+        return _parse_points_input(v, allow_negative=False)
+
+
+class UserPatchPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     display_name: str | None = None
     tier: Literal["basic", "pro"] | None = None
-    daily_limit_points: float | None = Field(default=None, ge=0)
+    daily_limit_points: Decimal | None = None
     alert_5m_tokens: int | None = Field(default=None, ge=0)
     is_enabled: bool | None = None
-    credit_delta_points: float | None = None
+
+    @field_validator("daily_limit_points", mode="before")
+    @classmethod
+    def _validate_optional_nonneg_points(cls, v: Any) -> Decimal | None:
+        if v is None:
+            return None
+        return _parse_points_input(v, allow_negative=False)
+
+
+class BalanceAdjustPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    delta_points: Decimal
+    idempotency_key: str = Field(..., min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=256)
+
+    @field_validator("delta_points", mode="before")
+    @classmethod
+    def _validate_delta_points(cls, v: Any) -> Decimal:
+        return _parse_points_input(v, allow_negative=True)
 
 
 class ApiKeyCreatePayload(BaseModel):
@@ -343,7 +420,7 @@ async def admin_overview(request: Request) -> dict[str, Any]:
                     COUNT(*) FILTER (WHERE used_fallback = TRUE)::BIGINT AS today_fallback_count,
                     COUNT(*) FILTER (WHERE status = 'failed')::BIGINT AS today_failed_count,
                     COALESCE(SUM(prompt_tokens + completion_tokens), 0)::BIGINT AS today_total_tokens,
-                    COALESCE(SUM(cost_micro) FILTER (WHERE status = 'settled'), 0)::BIGINT AS today_cost_micro
+                    COALESCE(SUM(cost_points) FILTER (WHERE status = 'settled'), 0) AS today_cost_points
                 FROM llm_usage_log
                 WHERE created_at >= %s
                 """,
@@ -357,15 +434,13 @@ async def admin_overview(request: Request) -> dict[str, Any]:
             await cur.execute("SELECT COUNT(*)::INT AS c FROM llm_anomaly_alert WHERE is_resolved = FALSE")
             unresolved_alerts = (await cur.fetchone())["c"]
 
-    cost_micro = int(log_stats["today_cost_micro"])
     return {
         "stats": {
             "today_requests": int(log_stats["today_requests"]),
             "today_fallback_count": int(log_stats["today_fallback_count"]),
             "today_failed_count": int(log_stats["today_failed_count"]),
             "today_total_tokens": int(log_stats["today_total_tokens"]),
-            "today_cost_micro": cost_micro,
-            "today_cost_points": micro_to_points(cost_micro),
+            "today_cost_points": format_points_str(log_stats["today_cost_points"]),
             "active_models_count": int(active_models),
             "unresolved_alerts_count": int(unresolved_alerts),
         }
@@ -485,8 +560,7 @@ async def admin_list_logs(
                 "cache_write_tokens": int(r.get("cache_write_tokens") or 0),
                 "completion_tokens": int(r["completion_tokens"]),
                 "usage_source": r["usage_source"],
-                "cost_micro": int(r["cost_micro"]),
-                "cost_points": micro_to_points(int(r["cost_micro"])),
+                "cost_points": format_points_str(r["cost_points"]),
                 "status": r["status"],
                 "http_status": int(r["http_status"]) if r["http_status"] is not None else None,
                 "latency_ms": float(r["latency_ms"]),
@@ -536,10 +610,10 @@ async def admin_channels(
 
             await cur.execute(
                 """
-                SELECT id, model_name, is_success, http_status, ttft_ms, latency_ms, error_msg, created_at
+                SELECT id, request_id, model_name, is_success, http_status, ttft_ms, latency_ms, error_msg, created_at
                 FROM (
                     SELECT
-                        id, model_name, is_success, http_status, ttft_ms, latency_ms, error_msg, created_at,
+                        id, request_id, model_name, is_success, http_status, ttft_ms, latency_ms, error_msg, created_at,
                         ROW_NUMBER() OVER (PARTITION BY model_name ORDER BY created_at DESC, id DESC) AS rn
                     FROM llm_channel_log
                     WHERE created_at >= NOW() - (%s * INTERVAL '1 minute')
@@ -556,6 +630,7 @@ async def admin_channels(
         bars_by_model.setdefault(r["model_name"], []).append(
             {
                 "id": int(r["id"]),
+                "request_id": r.get("request_id"),
                 "is_success": bool(r["is_success"]),
                 "http_status": int(r["http_status"]) if r["http_status"] is not None else None,
                 "ttft_ms": int(r["ttft_ms"]) if r["ttft_ms"] is not None else None,
@@ -643,15 +718,7 @@ async def admin_upsert_model(body: ModelUpsertPayload, request: Request) -> dict
         raise HTTPException(status_code=400, detail="model_name cannot be empty")
     upstream_model = body.upstream_model.strip() or model_name
     upstream_url = body.upstream_url.strip()
-
-    if body.call_points is not None:
-        call_price_micro = max(0, points_to_micro(body.call_points))
-    elif body.call_price_micro is not None:
-        call_price_micro = max(0, int(body.call_price_micro))
-    else:
-        call_price_micro = 0
-
-    tiers = sorted(set(body.allowed_tiers)) if body.allowed_tiers else ["basic", "pro"]
+    tiers = sorted(set(body.allowed_tiers))
 
     pool = request.app.state.pool
     async with pool.connection() as conn:
@@ -689,7 +756,7 @@ async def admin_upsert_model(body: ModelUpsertPayload, request: Request) -> dict
                 INSERT INTO llm_model_config (
                     model_name, upstream_model, endpoint_type, upstream_url, api_key_env,
                     billing_mode, input_points_per_1m, output_points_per_1m,
-                    cache_points_per_1m, cache_write_points_per_1m, call_price_micro,
+                    cache_points_per_1m, cache_write_points_per_1m, call_points,
                     default_max_tokens, rpm_limit, timeout_sec, max_retries, allowed_tiers,
                     is_enabled, updated_at
                 ) VALUES (
@@ -709,7 +776,7 @@ async def admin_upsert_model(body: ModelUpsertPayload, request: Request) -> dict
                     output_points_per_1m = EXCLUDED.output_points_per_1m,
                     cache_points_per_1m = EXCLUDED.cache_points_per_1m,
                     cache_write_points_per_1m = EXCLUDED.cache_write_points_per_1m,
-                    call_price_micro = EXCLUDED.call_price_micro,
+                    call_points = EXCLUDED.call_points,
                     default_max_tokens = EXCLUDED.default_max_tokens,
                     rpm_limit = EXCLUDED.rpm_limit,
                     timeout_sec = EXCLUDED.timeout_sec,
@@ -726,11 +793,11 @@ async def admin_upsert_model(body: ModelUpsertPayload, request: Request) -> dict
                     upstream_url,
                     body.api_key_env.strip(),
                     body.billing_mode,
-                    int(body.input_points_per_1m),
-                    int(body.output_points_per_1m),
-                    int(body.cache_points_per_1m),
-                    int(body.cache_write_points_per_1m),
-                    call_price_micro,
+                    body.input_points_per_1m,
+                    body.output_points_per_1m,
+                    body.cache_points_per_1m,
+                    body.cache_write_points_per_1m,
+                    body.call_points,
                     int(body.default_max_tokens),
                     int(body.rpm_limit),
                     float(body.timeout_sec),
@@ -742,6 +809,35 @@ async def admin_upsert_model(body: ModelUpsertPayload, request: Request) -> dict
             saved = await cur.fetchone()
         await conn.commit()
 
+    invalidate_routing_cache()
+    return {"ok": True, "item": _serialize_model(saved)}
+
+
+@router.patch("/admin/api/models/{model_name:path}", dependencies=[Depends(require_admin)])
+async def admin_patch_model_enabled(
+    model_name: str,
+    body: EnabledPatchPayload,
+    request: Request,
+) -> dict[str, Any]:
+    name = unquote(model_name).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="model_name cannot be empty")
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                UPDATE llm_model_config
+                SET is_enabled = %s, updated_at = NOW()
+                WHERE model_name = %s
+                RETURNING *
+                """,
+                (bool(body.is_enabled), name),
+            )
+            saved = await cur.fetchone()
+            if saved is None:
+                raise HTTPException(status_code=404, detail=f"Model '{name}' not found")
+        await conn.commit()
     invalidate_routing_cache()
     return {"ok": True, "item": _serialize_model(saved)}
 
@@ -878,6 +974,35 @@ async def admin_upsert_route_group(body: RouteGroupUpsertPayload, request: Reque
     return {"ok": True, "item": _serialize_route_group(saved)}
 
 
+@router.patch("/admin/api/route-groups/{group_name:path}", dependencies=[Depends(require_admin)])
+async def admin_patch_route_group_enabled(
+    group_name: str,
+    body: EnabledPatchPayload,
+    request: Request,
+) -> dict[str, Any]:
+    name = unquote(group_name).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="group_name cannot be empty")
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                UPDATE llm_route_group
+                SET is_enabled = %s, updated_at = NOW()
+                WHERE group_name = %s
+                RETURNING *
+                """,
+                (bool(body.is_enabled), name),
+            )
+            saved = await cur.fetchone()
+            if saved is None:
+                raise HTTPException(status_code=404, detail=f"Route group '{name}' not found")
+        await conn.commit()
+    invalidate_routing_cache()
+    return {"ok": True, "item": _serialize_route_group(saved)}
+
+
 @router.delete("/admin/api/route-groups", dependencies=[Depends(require_admin)])
 async def admin_delete_route_group(
     request: Request,
@@ -908,14 +1033,14 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
             users = await cur.fetchall()
             await cur.execute(
                 """
-                SELECT user_id, COALESCE(SUM(cost_micro), 0)::BIGINT AS used_micro
+                SELECT user_id, COALESCE(SUM(cost_points), 0) AS used_points
                 FROM llm_usage_log
                 WHERE status = 'settled' AND created_at >= %s
                 GROUP BY user_id
                 """,
                 (day_start,),
             )
-            pg_used = {r["user_id"]: int(r["used_micro"]) for r in await cur.fetchall()}
+            pg_used = {r["user_id"]: to_decimal_points(r["used_points"]) for r in await cur.fetchall()}
             await cur.execute(
                 """
                 SELECT
@@ -932,35 +1057,33 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
             }
 
     redis_vals: list[Any] = []
-    inflight_map: dict[str, int] = {}
+    inflight_map: dict[str, Decimal] = {}
     if users:
         user_ids = [u["user_id"] for u in users]
         keys = [f"llm:quota:day:{uid}:{ymd}" for uid in user_ids]
         redis_vals = await redis.mget(keys)
-        inflight_map = await get_users_inflight_micro(redis, user_ids)
+        inflight_map = await get_users_inflight_points(redis, user_ids)
 
     items = []
     for idx, u in enumerate(users):
         uid = u["user_id"]
-        r_val = int(redis_vals[idx] or 0) if idx < len(redis_vals) else 0
-        today_used_micro = max(r_val, pg_used.get(uid, 0))
-        bal_micro = int(u["balance_micro"])
-        frz_micro = int(inflight_map.get(uid, 0))
-        lim_micro = int(u["daily_limit_micro"])
+        r_val = (
+            _redis_int_to_points(redis_vals[idx])
+            if idx < len(redis_vals) and redis_vals[idx] is not None
+            else Decimal("0")
+        )
+        today_used_pts = max(r_val, pg_used.get(uid, Decimal("0")))
+        frz_pts = inflight_map.get(uid, Decimal("0"))
         k_total, k_active = key_counts.get(uid, (0, 0))
         items.append(
             {
                 "user_id": uid,
                 "display_name": u["display_name"],
                 "tier": u["tier"],
-                "balance_micro": bal_micro,
-                "balance_points": micro_to_points(bal_micro),
-                "frozen_micro": frz_micro,
-                "frozen_points": micro_to_points(frz_micro),
-                "daily_limit_micro": lim_micro,
-                "daily_limit_points": micro_to_points(lim_micro),
-                "today_used_micro": today_used_micro,
-                "today_used_points": micro_to_points(today_used_micro),
+                "balance_points": format_points_str(u["balance_points"]),
+                "frozen_points": format_points_str(frz_pts),
+                "daily_limit_points": format_points_str(u["daily_limit_points"]),
+                "today_used_points": format_points_str(today_used_pts),
                 "alert_5m_tokens": int(u["alert_5m_tokens"]),
                 "is_enabled": bool(u["is_enabled"]),
                 "keys_count": k_total,
@@ -971,101 +1094,261 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
     return {"items": items}
 
 
-@router.post("/admin/api/users", dependencies=[Depends(require_admin)])
-async def admin_upsert_user(body: UserUpsertPayload, request: Request) -> dict[str, Any]:
+@router.post("/admin/api/users", status_code=201, dependencies=[Depends(require_admin)])
+async def admin_create_user(
+    body: UserCreatePayload,
+    request: Request,
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
     uid = body.user_id.strip()
     if not uid:
         raise HTTPException(status_code=400, detail="user_id cannot be empty")
+    display_name = body.display_name.strip() or uid
+    init_bal = body.initial_balance_points
+    operator = str(admin.get("sub") or "")
 
-    delta_micro = points_to_micro(body.credit_delta_points) if body.credit_delta_points is not None else 0
     pool = request.app.state.pool
-
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute("SELECT * FROM llm_user_account WHERE user_id = %s FOR UPDATE", (uid,))
-            existing = await cur.fetchone()
+            await cur.execute(
+                "SELECT 1 FROM llm_user_account WHERE user_id = %s",
+                (uid,),
+            )
+            if await cur.fetchone() is not None:
+                raise HTTPException(status_code=409, detail=f"User '{uid}' already exists")
 
-            if existing is None:
-                display_name = body.display_name if body.display_name is not None else uid
-                tier = body.tier or "basic"
-                daily_limit_micro = (
-                    points_to_micro(body.daily_limit_points)
-                    if body.daily_limit_points is not None
-                    else 50_000_000
-                )
-                alert_5m = int(body.alert_5m_tokens) if body.alert_5m_tokens is not None else 100_000
-                is_enabled = True if body.is_enabled is None else bool(body.is_enabled)
-                init_balance = max(0, delta_micro)
+            await cur.execute(
+                """
+                INSERT INTO llm_user_account (
+                    user_id, display_name, tier, balance_points, daily_limit_points,
+                    alert_5m_tokens, is_enabled, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                RETURNING *
+                """,
+                (
+                    uid,
+                    display_name,
+                    body.tier,
+                    init_bal,
+                    body.daily_limit_points,
+                    int(body.alert_5m_tokens),
+                    bool(body.is_enabled),
+                ),
+            )
+            saved = await cur.fetchone()
 
+            if init_bal > 0:
                 await cur.execute(
                     """
-                    INSERT INTO llm_user_account (
-                        user_id, display_name, tier, balance_micro, daily_limit_micro,
-                        alert_5m_tokens, is_enabled, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                    RETURNING *
+                    INSERT INTO llm_credit_ledger (
+                        user_id, idempotency_key, delta_points, balance_after_points, reason, operator
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (uid, display_name, tier, init_balance, daily_limit_micro, alert_5m, is_enabled),
+                    (uid, f"init:{uid}", init_bal, init_bal, "initial_balance", operator),
                 )
-                saved = await cur.fetchone()
-            else:
-                display_name = (
-                    body.display_name if body.display_name is not None else existing["display_name"]
-                )
-                tier = body.tier if body.tier is not None else existing["tier"]
-                daily_limit_micro = (
-                    points_to_micro(body.daily_limit_points)
-                    if body.daily_limit_points is not None
-                    else int(existing["daily_limit_micro"])
-                )
-                alert_5m = (
-                    int(body.alert_5m_tokens)
-                    if body.alert_5m_tokens is not None
-                    else int(existing["alert_5m_tokens"])
-                )
-                is_enabled = (
-                    bool(body.is_enabled) if body.is_enabled is not None else bool(existing["is_enabled"])
-                )
-                new_balance = int(existing["balance_micro"]) + delta_micro
-
-                await cur.execute(
-                    """
-                    UPDATE llm_user_account
-                    SET display_name = %s,
-                        tier = %s,
-                        balance_micro = %s,
-                        daily_limit_micro = %s,
-                        alert_5m_tokens = %s,
-                        is_enabled = %s,
-                        updated_at = NOW()
-                    WHERE user_id = %s
-                    RETURNING *
-                    """,
-                    (display_name, tier, new_balance, daily_limit_micro, alert_5m, is_enabled, uid),
-                )
-                saved = await cur.fetchone()
         await conn.commit()
 
-    inflight_map = await get_users_inflight_micro(request.app.state.redis, [uid])
-    frz_micro = int(inflight_map.get(uid, 0))
-
+    await bump_balance_version(request.app.state.redis, uid)
     return {
         "ok": True,
         "item": {
             "user_id": saved["user_id"],
             "display_name": saved["display_name"],
             "tier": saved["tier"],
-            "balance_micro": int(saved["balance_micro"]),
-            "balance_points": micro_to_points(int(saved["balance_micro"])),
-            "frozen_micro": frz_micro,
-            "frozen_points": micro_to_points(frz_micro),
-            "daily_limit_micro": int(saved["daily_limit_micro"]),
-            "daily_limit_points": micro_to_points(int(saved["daily_limit_micro"])),
+            "balance_points": format_points_str(saved["balance_points"]),
+            "frozen_points": "0",
+            "daily_limit_points": format_points_str(saved["daily_limit_points"]),
+            "today_used_points": "0",
+            "alert_5m_tokens": int(saved["alert_5m_tokens"]),
+            "is_enabled": bool(saved["is_enabled"]),
+            "keys_count": 0,
+            "active_keys_count": 0,
+            "updated_at": _iso(saved["updated_at"]),
+        },
+    }
+
+
+@router.patch("/admin/api/users/{user_id}", dependencies=[Depends(require_admin)])
+async def admin_patch_user(
+    user_id: str,
+    body: UserPatchPayload,
+    request: Request,
+) -> dict[str, Any]:
+    uid = user_id.strip()
+    if not uid:
+        raise HTTPException(status_code=400, detail="user_id cannot be empty")
+
+    updates: list[str] = []
+    params: list[Any] = []
+    if body.display_name is not None:
+        updates.append("display_name = %s")
+        params.append(body.display_name.strip() or uid)
+    if body.tier is not None:
+        updates.append("tier = %s")
+        params.append(body.tier)
+    if body.daily_limit_points is not None:
+        updates.append("daily_limit_points = %s")
+        params.append(body.daily_limit_points)
+    if body.alert_5m_tokens is not None:
+        updates.append("alert_5m_tokens = %s")
+        params.append(int(body.alert_5m_tokens))
+    if body.is_enabled is not None:
+        updates.append("is_enabled = %s")
+        params.append(bool(body.is_enabled))
+
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            if not updates:
+                await cur.execute("SELECT * FROM llm_user_account WHERE user_id = %s", (uid,))
+            else:
+                updates.append("updated_at = NOW()")
+                params.append(uid)
+                await cur.execute(
+                    f"""
+                    UPDATE llm_user_account
+                    SET {', '.join(updates)}
+                    WHERE user_id = %s
+                    RETURNING *
+                    """,
+                    params,
+                )
+            saved = await cur.fetchone()
+            if saved is None:
+                raise HTTPException(status_code=404, detail=f"User '{uid}' not found")
+        await conn.commit()
+
+    inflight_map = await get_users_inflight_points(request.app.state.redis, [uid])
+    frz_pts = inflight_map.get(uid, Decimal("0"))
+    return {
+        "ok": True,
+        "item": {
+            "user_id": saved["user_id"],
+            "display_name": saved["display_name"],
+            "tier": saved["tier"],
+            "balance_points": format_points_str(saved["balance_points"]),
+            "frozen_points": format_points_str(frz_pts),
+            "daily_limit_points": format_points_str(saved["daily_limit_points"]),
             "alert_5m_tokens": int(saved["alert_5m_tokens"]),
             "is_enabled": bool(saved["is_enabled"]),
             "updated_at": _iso(saved["updated_at"]),
         },
     }
+
+
+@router.post("/admin/api/users/{user_id}/adjust-balance", dependencies=[Depends(require_admin)])
+async def admin_adjust_balance(
+    user_id: str,
+    body: BalanceAdjustPayload,
+    request: Request,
+    admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    uid = user_id.strip()
+    idem_key = body.idempotency_key.strip()
+    if not uid or not idem_key:
+        raise HTTPException(status_code=400, detail="user_id and idempotency_key cannot be empty")
+    if body.delta_points == 0:
+        raise HTTPException(status_code=400, detail="delta_points cannot be 0")
+
+    operator = str(admin.get("sub") or "")
+    reason = body.reason.strip()
+    pool = request.app.state.pool
+    deduplicated = False
+
+    async with pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT * FROM llm_user_account WHERE user_id = %s FOR UPDATE",
+                (uid,),
+            )
+            existing_user = await cur.fetchone()
+            if existing_user is None:
+                raise HTTPException(status_code=404, detail=f"User '{uid}' not found")
+
+            await cur.execute(
+                "SELECT * FROM llm_credit_ledger WHERE idempotency_key = %s",
+                (idem_key,),
+            )
+            existing_ledger = await cur.fetchone()
+            if existing_ledger is not None:
+                if existing_ledger["user_id"] != uid:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="idempotency_key already used for a different user",
+                    )
+                deduplicated = True
+                saved_user = existing_user
+                ledger_row = existing_ledger
+            else:
+                new_balance = quantize_points(
+                    to_decimal_points(existing_user["balance_points"]) + body.delta_points
+                )
+                await cur.execute(
+                    """
+                    UPDATE llm_user_account
+                    SET balance_points = %s, updated_at = NOW()
+                    WHERE user_id = %s
+                    RETURNING *
+                    """,
+                    (new_balance, uid),
+                )
+                saved_user = await cur.fetchone()
+                await cur.execute(
+                    """
+                    INSERT INTO llm_credit_ledger (
+                        user_id, idempotency_key, delta_points, balance_after_points, reason, operator
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (uid, idem_key, body.delta_points, new_balance, reason, operator),
+                )
+                ledger_row = await cur.fetchone()
+        await conn.commit()
+
+    if not deduplicated:
+        await bump_balance_version(request.app.state.redis, uid)
+
+    inflight_map = await get_users_inflight_points(request.app.state.redis, [uid])
+    frz_pts = inflight_map.get(uid, Decimal("0"))
+    return {
+        "ok": True,
+        "deduplicated": deduplicated,
+        "item": {
+            "user_id": saved_user["user_id"],
+            "display_name": saved_user["display_name"],
+            "tier": saved_user["tier"],
+            "balance_points": format_points_str(saved_user["balance_points"]),
+            "frozen_points": format_points_str(frz_pts),
+            "daily_limit_points": format_points_str(saved_user["daily_limit_points"]),
+            "alert_5m_tokens": int(saved_user["alert_5m_tokens"]),
+            "is_enabled": bool(saved_user["is_enabled"]),
+            "updated_at": _iso(saved_user["updated_at"]),
+        },
+        "ledger": _serialize_ledger(ledger_row),
+    }
+
+
+@router.get("/admin/api/users/{user_id}/ledger", dependencies=[Depends(require_admin)])
+async def admin_user_ledger(
+    user_id: str,
+    request: Request,
+    limit: int = Query(50, ge=1, le=500),
+) -> dict[str, Any]:
+    uid = user_id.strip()
+    pool = request.app.state.pool
+    async with pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT * FROM llm_credit_ledger
+                WHERE user_id = %s
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s
+                """,
+                (uid, limit),
+            )
+            rows = await cur.fetchall()
+    return {"items": [_serialize_ledger(r) for r in rows]}
 
 
 @router.get("/admin/api/api-keys", dependencies=[Depends(require_admin)])

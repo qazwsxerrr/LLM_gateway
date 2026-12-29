@@ -4,44 +4,61 @@ import {
   type ApiKeyItem,
   type UserAccount,
   type UserTier,
+  adjustUserBalance,
   copyText,
   createApiKey,
+  createUser,
   deleteApiKey,
   fetchApiKeys,
   fetchUsers,
   formatDateTime,
   formatPoints,
+  isNegativePoints,
+  isPositivePoints,
   patchApiKey,
-  upsertUser,
+  patchUser,
 } from "../api";
 
 interface UsersTabProps {
   refreshKey: number;
 }
 
-interface UserModalState {
+interface UserProfileModalState {
   isNew: boolean;
   user_id: string;
   display_name: string;
   tier: UserTier;
-  credit_delta_points: string;
-  daily_limit_points: number;
+  initial_balance_points: string;
+  daily_limit_points: string;
   alert_5m_tokens: number;
   is_enabled: boolean;
-  current_balance_points: number;
 }
 
-const INITIAL_NEW_USER: UserModalState = {
+interface BalanceModalState {
+  user_id: string;
+  current_balance_points: string;
+  delta_points: string;
+  reason: string;
+  idempotency_key: string;
+}
+
+const INITIAL_NEW_USER: UserProfileModalState = {
   isNew: true,
   user_id: "",
   display_name: "",
   tier: "basic",
-  credit_delta_points: "10000",
-  daily_limit_points: 50000,
+  initial_balance_points: "10000",
+  daily_limit_points: "50000",
   alert_5m_tokens: 100000,
   is_enabled: true,
-  current_balance_points: 0,
 };
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `adj_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export default function UsersTab({ refreshKey }: UsersTabProps) {
   const [users, setUsers] = useState<UserAccount[]>([]);
@@ -50,8 +67,11 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
 
   const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
 
-  const [userModal, setUserModal] = useState<UserModalState | null>(null);
+  const [userModal, setUserModal] = useState<UserProfileModalState | null>(null);
   const [savingUser, setSavingUser] = useState(false);
+
+  const [balanceModal, setBalanceModal] = useState<BalanceModalState | null>(null);
+  const [savingBalance, setSavingBalance] = useState(false);
 
   // API Keys modal state
   const [keysModalUser, setKeysModalUser] = useState<UserAccount | null>(null);
@@ -87,14 +107,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
     setTogglingUserId(u.user_id);
     setError(null);
     try {
-      await upsertUser({
-        user_id: u.user_id,
-        display_name: u.display_name,
-        tier: u.tier,
-        daily_limit_points: u.daily_limit_points,
-        alert_5m_tokens: u.alert_5m_tokens,
-        is_enabled: !u.is_enabled,
-      });
+      await patchUser(u.user_id, { is_enabled: !u.is_enabled });
       await loadUsers();
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
@@ -109,11 +122,20 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
       user_id: u.user_id,
       display_name: u.display_name,
       tier: u.tier,
-      credit_delta_points: "0",
+      initial_balance_points: "0",
       daily_limit_points: u.daily_limit_points,
       alert_5m_tokens: u.alert_5m_tokens,
       is_enabled: u.is_enabled,
+    });
+  };
+
+  const openBalanceModal = (u: UserAccount) => {
+    setBalanceModal({
+      user_id: u.user_id,
       current_balance_points: u.balance_points,
+      delta_points: "",
+      reason: "",
+      idempotency_key: makeIdempotencyKey(),
     });
   };
 
@@ -125,30 +147,61 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
       setError("请输入用户 ID");
       return;
     }
-    const delta = Number(userModal.credit_delta_points || 0);
-    if (!Number.isFinite(delta)) {
-      setError("积分变动需为有效数字");
-      return;
-    }
 
     setSavingUser(true);
     setError(null);
     try {
-      await upsertUser({
-        user_id: uid,
-        display_name: userModal.display_name.trim() || uid,
-        tier: userModal.tier,
-        daily_limit_points: userModal.daily_limit_points,
-        alert_5m_tokens: userModal.alert_5m_tokens,
-        is_enabled: userModal.is_enabled,
-        credit_delta_points: delta,
-      });
+      if (userModal.isNew) {
+        await createUser({
+          user_id: uid,
+          display_name: userModal.display_name.trim() || uid,
+          tier: userModal.tier,
+          initial_balance_points: userModal.initial_balance_points.trim() || "0",
+          daily_limit_points: userModal.daily_limit_points.trim() || "50000",
+          alert_5m_tokens: userModal.alert_5m_tokens,
+          is_enabled: userModal.is_enabled,
+        });
+      } else {
+        await patchUser(uid, {
+          display_name: userModal.display_name.trim() || uid,
+          tier: userModal.tier,
+          daily_limit_points: userModal.daily_limit_points.trim() || "0",
+          alert_5m_tokens: userModal.alert_5m_tokens,
+          is_enabled: userModal.is_enabled,
+        });
+      }
       setUserModal(null);
       await loadUsers();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败");
     } finally {
       setSavingUser(false);
+    }
+  };
+
+  const handleAdjustBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!balanceModal) return;
+    const delta = balanceModal.delta_points.trim();
+    if (!delta || Number(delta) === 0 || !Number.isFinite(Number(delta))) {
+      setError("请输入非零有效积分变动值");
+      return;
+    }
+
+    setSavingBalance(true);
+    setError(null);
+    try {
+      await adjustUserBalance(balanceModal.user_id, {
+        delta_points: delta,
+        idempotency_key: balanceModal.idempotency_key,
+        reason: balanceModal.reason.trim(),
+      });
+      setBalanceModal(null);
+      await loadUsers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "调额失败");
+    } finally {
+      setSavingBalance(false);
     }
   };
 
@@ -241,6 +294,9 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
     }
   };
 
+  const curlOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8010";
+
   return (
     <div className="space-y-4">
       {error && (
@@ -291,114 +347,121 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                   </td>
                 </tr>
               ) : (
-                users.map((u) => (
-                  <tr key={u.user_id} className="hover:bg-[#ecfafa] transition-colors">
-                    <td className="py-2.5 px-4 whitespace-nowrap">
-                      <span className="num-mono font-medium text-[#202124]">{u.user_id}</span>
-                      {u.display_name && u.display_name !== u.user_id && (
-                        <span className="text-[12px] text-[#62666c] ml-2">
-                          {u.display_name}
+                users.map((u) => {
+                  const negative = isNegativePoints(u.balance_points);
+                  const frozen = isPositivePoints(u.frozen_points);
+                  return (
+                    <tr key={u.user_id} className="hover:bg-[#ecfafa] transition-colors">
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span className="num-mono font-medium text-[#202124]">{u.user_id}</span>
+                        {u.display_name && u.display_name !== u.user_id && (
+                          <span className="text-[12px] text-[#62666c] ml-2">
+                            {u.display_name}
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={
+                            u.tier === "pro"
+                              ? "pill pill-teal num-mono !text-[11px] !px-2 !py-0"
+                              : "pill pill-muted num-mono !text-[11px] !px-2 !py-0"
+                          }
+                        >
+                          {u.tier}
                         </span>
-                      )}
-                    </td>
+                      </td>
 
-                    <td className="py-2.5 px-3">
-                      <span
-                        className={
-                          u.tier === "pro"
-                            ? "pill pill-teal num-mono !text-[11px] !px-2 !py-0"
-                            : "pill pill-muted num-mono !text-[11px] !px-2 !py-0"
-                        }
-                      >
-                        {u.tier}
-                      </span>
-                    </td>
-
-                    <td className="py-2.5 px-3 text-right num-mono font-medium text-[#202124] whitespace-nowrap">
-                      <span
-                        className={
-                          u.balance_points < 0 ? "text-[#982633] font-semibold" : undefined
-                        }
-                      >
-                        {formatPoints(u.balance_points, 3)}
-                      </span>
-                      {u.balance_points < 0 && (
-                        <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
-                          欠费
+                      <td className="py-2.5 px-3 text-right num-mono font-medium text-[#202124] whitespace-nowrap">
+                        <span className={negative ? "text-[#982633] font-semibold" : undefined}>
+                          {formatPoints(u.balance_points, 8)}
                         </span>
-                      )}
-                      {u.frozen_points > 0 && (
-                        <span className="text-[11px] text-[#794406] ml-1.5">
-                          (冻 {formatPoints(u.frozen_points, 3)})
+                        {negative && (
+                          <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
+                            欠费
+                          </span>
+                        )}
+                        {frozen && (
+                          <span className="text-[11px] text-[#794406] ml-1.5">
+                            (冻 {formatPoints(u.frozen_points, 8)})
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap">
+                        {formatPoints(u.today_used_points, 8)}{" "}
+                        <span className="text-[#62666c]">
+                          / {formatPoints(u.daily_limit_points, 8)}
                         </span>
-                      )}
-                    </td>
+                      </td>
 
-                    <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap">
-                      {formatPoints(u.today_used_points, 3)}{" "}
-                      <span className="text-[#62666c]">
-                        / {formatPoints(u.daily_limit_points, 0)}
-                      </span>
-                    </td>
+                      <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#62666c] whitespace-nowrap">
+                        {u.alert_5m_tokens.toLocaleString("zh-CN")}
+                      </td>
 
-                    <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#62666c] whitespace-nowrap">
-                      {u.alert_5m_tokens.toLocaleString("zh-CN")}
-                    </td>
+                      <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                        <span
+                          className={`num-mono text-[12.5px] ${
+                            (u.active_keys_count ?? 0) > 0
+                              ? "text-[#006265] font-semibold"
+                              : "text-[#62666c]"
+                          }`}
+                        >
+                          {u.active_keys_count ?? 0}/{u.keys_count ?? 0}
+                        </span>
+                      </td>
 
-                    <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                      <span
-                        className={`num-mono text-[12.5px] ${
-                          (u.active_keys_count ?? 0) > 0
-                            ? "text-[#006265] font-semibold"
-                            : "text-[#62666c]"
-                        }`}
-                      >
-                        {u.active_keys_count ?? 0}/{u.keys_count ?? 0}
-                      </span>
-                    </td>
-
-                    <td className="py-2.5 px-3 text-center">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={u.is_enabled}
-                        data-checked={String(u.is_enabled)}
-                        disabled={togglingUserId === u.user_id}
-                        onClick={() => handleToggleUserEnabled(u)}
-                        className="gw-switch"
-                      >
-                        <span className="gw-switch-thumb" />
-                      </button>
-                    </td>
-
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
+                      <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
-                          onClick={() => openEditModal(u)}
-                          className="btn-primary-soft !py-1 !px-2.5 !text-[12px]"
+                          role="switch"
+                          aria-checked={u.is_enabled}
+                          data-checked={String(u.is_enabled)}
+                          disabled={togglingUserId === u.user_id}
+                          onClick={() => handleToggleUserEnabled(u)}
+                          className="gw-switch"
                         >
-                          调额
+                          <span className="gw-switch-thumb" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => openApiKeysModal(u)}
-                          className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
-                        >
-                          <KeyRound className="w-3.5 h-3.5 text-[#006265]" />
-                          <span>API Keys</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
+                      </td>
+
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openBalanceModal(u)}
+                            className="btn-primary-soft !py-1 !px-2.5 !text-[12px]"
+                          >
+                            调额
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(u)}
+                            className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openApiKeysModal(u)}
+                            className="btn-secondary-soft !py-1 !px-2.5 !text-[12px]"
+                          >
+                            <KeyRound className="w-3.5 h-3.5 text-[#006265]" />
+                            <span>API Keys</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       </section>
 
-      {/* Edit / Create User Modal */}
+      {/* Create / Edit Profile Modal */}
       {userModal && (
         <div
           className="fixed inset-0 z-50 bg-black/25 flex items-center justify-center p-4"
@@ -410,7 +473,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
           >
             <div className="flex items-center justify-between pb-3 border-b border-[#dedfd7]">
               <h3 className="text-[15px] font-semibold text-[#202124]">
-                {userModal.isNew ? "新增用户" : `调额 · ${userModal.user_id}`}
+                {userModal.isNew ? "新增用户" : `编辑用户 · ${userModal.user_id}`}
               </h3>
               <button
                 type="button"
@@ -422,28 +485,6 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
             </div>
 
             <form onSubmit={handleSaveUser} className="mt-4 space-y-3">
-              {!userModal.isNew && (
-                <div className="rounded-lg bg-[#f1f1ec] px-3 py-2 flex items-center justify-between text-[12.5px]">
-                  <span className="text-[#62666c]">当前余额</span>
-                  <span className="inline-flex items-center">
-                    <span
-                      className={`num-mono font-semibold ${
-                        userModal.current_balance_points < 0
-                          ? "text-[#982633]"
-                          : "text-[#006265]"
-                      }`}
-                    >
-                      {formatPoints(userModal.current_balance_points, 3)}
-                    </span>
-                    {userModal.current_balance_points < 0 && (
-                      <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
-                        欠费
-                      </span>
-                    )}
-                  </span>
-                </div>
-              )}
-
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[12px] text-[#62666c] mb-1">用户 ID *</label>
@@ -475,23 +516,24 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
               </div>
 
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] text-[#62666c] mb-1">
-                    {userModal.isNew ? "初始积分" : "积分增减（负数为扣减）"}
-                  </label>
-                  <input
-                    type="number"
-                    step="0.001"
-                    value={userModal.credit_delta_points}
-                    onChange={(e) =>
-                      setUserModal((p) =>
-                        p ? { ...p, credit_delta_points: e.target.value } : p
-                      )
-                    }
-                    className="gw-input num-mono"
-                  />
-                </div>
-                <div>
+                {userModal.isNew && (
+                  <div>
+                    <label className="block text-[12px] text-[#62666c] mb-1">初始积分</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={userModal.initial_balance_points}
+                      onChange={(e) =>
+                        setUserModal((p) =>
+                          p ? { ...p, initial_balance_points: e.target.value } : p
+                        )
+                      }
+                      className="gw-input num-mono"
+                    />
+                  </div>
+                )}
+                <div className={userModal.isNew ? undefined : "col-span-2"}>
                   <label className="block text-[12px] text-[#62666c] mb-1">套餐</label>
                   <select
                     value={userModal.tier}
@@ -516,18 +558,11 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                   <input
                     type="number"
                     min={0}
+                    step="any"
                     value={userModal.daily_limit_points}
                     onChange={(e) =>
                       setUserModal((p) =>
-                        p
-                          ? {
-                              ...p,
-                              daily_limit_points: Math.max(
-                                0,
-                                Number(e.target.value) || 0
-                              ),
-                            }
-                          : p
+                        p ? { ...p, daily_limit_points: e.target.value } : p
                       )
                     }
                     className="gw-input num-mono"
@@ -539,7 +574,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                   </label>
                   <input
                     type="number"
-                    min={1}
+                    min={0}
                     value={userModal.alert_5m_tokens}
                     onChange={(e) =>
                       setUserModal((p) =>
@@ -547,8 +582,8 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                           ? {
                               ...p,
                               alert_5m_tokens: Math.max(
-                                1,
-                                parseInt(e.target.value || "100000", 10)
+                                0,
+                                parseInt(e.target.value || "0", 10)
                               ),
                             }
                           : p
@@ -574,6 +609,104 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                 >
                   <Check className="w-4 h-4" />
                   <span>{savingUser ? "保存中..." : "保存"}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Idempotent Adjust Balance Modal */}
+      {balanceModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/25 flex items-center justify-center p-4"
+          onClick={() => setBalanceModal(null)}
+        >
+          <div
+            className="gw-card w-full max-w-sm p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-[#dedfd7]">
+              <h3 className="text-[15px] font-semibold text-[#202124]">
+                调额 · <span className="num-mono">{balanceModal.user_id}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setBalanceModal(null)}
+                className="text-[#62666c] hover:text-[#202124] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdjustBalance} className="mt-4 space-y-3">
+              <div className="rounded-lg bg-[#f1f1ec] px-3 py-2 flex items-center justify-between text-[12.5px]">
+                <span className="text-[#62666c]">当前余额</span>
+                <span className="inline-flex items-center">
+                  <span
+                    className={`num-mono font-semibold ${
+                      isNegativePoints(balanceModal.current_balance_points)
+                        ? "text-[#982633]"
+                        : "text-[#006265]"
+                    }`}
+                  >
+                    {formatPoints(balanceModal.current_balance_points, 8)}
+                  </span>
+                  {isNegativePoints(balanceModal.current_balance_points) && (
+                    <span className="pill pill-error !px-1.5 !py-0 !text-[11px] ml-1.5">
+                      欠费
+                    </span>
+                  )}
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-[12px] text-[#62666c] mb-1">
+                  积分增减（负数为扣减） *
+                </label>
+                <input
+                  type="number"
+                  required
+                  step="any"
+                  value={balanceModal.delta_points}
+                  onChange={(e) =>
+                    setBalanceModal((p) =>
+                      p ? { ...p, delta_points: e.target.value } : p
+                    )
+                  }
+                  placeholder="如 1000 或 -50"
+                  className="gw-input num-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[12px] text-[#62666c] mb-1">备注原因</label>
+                <input
+                  type="text"
+                  value={balanceModal.reason}
+                  onChange={(e) =>
+                    setBalanceModal((p) => (p ? { ...p, reason: e.target.value } : p))
+                  }
+                  placeholder="如 充值 / 人工核减"
+                  className="gw-input"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#dedfd7]">
+                <button
+                  type="button"
+                  onClick={() => setBalanceModal(null)}
+                  className="btn-secondary-soft"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingBalance}
+                  className="btn-primary-soft"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{savingBalance ? "提交中..." : "确认调额"}</span>
                 </button>
               </div>
             </form>
@@ -648,7 +781,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                     type="button"
                     onClick={() =>
                       handleCopy(
-                        `curl http://127.0.0.1:8010/v1/chat/completions -H "Authorization: Bearer ${createdPlainKey}" -H "Content-Type: application/json" -d '{"model":"chat-default","messages":[{"role":"user","content":"hi"}]}'`,
+                        `curl ${curlOrigin}/v1/chat/completions -H "Authorization: Bearer ${createdPlainKey}" -H "Content-Type: application/json" -d '{"model":"chat-default","messages":[{"role":"user","content":"hi"}]}'`,
                         "curl"
                       )
                     }

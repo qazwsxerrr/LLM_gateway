@@ -86,7 +86,11 @@ async def require_admin(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Admin authentication required")
 
     client_host = (request.client.host if request.client else "").strip().lower()
-    if client_host in LOOPBACK_HOSTS:
+    forwarded = bool(
+        request.headers.get("x-forwarded-for", "").strip()
+        or request.headers.get("x-real-ip", "").strip()
+    )
+    if client_host in LOOPBACK_HOSTS and not forwarded:
         return {"sub": "loopback_admin", "roles": ["admin"]}
 
     raise HTTPException(status_code=401, detail="Admin authentication required")

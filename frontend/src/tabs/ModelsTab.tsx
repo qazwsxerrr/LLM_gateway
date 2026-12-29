@@ -14,6 +14,8 @@ import {
   fetchModels,
   fetchRouteGroups,
   formatPoints,
+  patchModelEnabled,
+  patchRouteGroupEnabled,
   upsertModel,
   upsertRouteGroup,
 } from "../api";
@@ -43,11 +45,11 @@ const EMPTY_MODEL_FORM: ModelUpsertPayload = {
   upstream_url: "https://api.siliconflow.cn/v1",
   api_key_env: "SILICONFLOW_API_KEY",
   billing_mode: "per_token",
-  input_points_per_1m: 1000,
-  output_points_per_1m: 3000,
-  cache_points_per_1m: 200,
-  cache_write_points_per_1m: 0,
-  call_points: 0,
+  input_points_per_1m: "1000",
+  output_points_per_1m: "3000",
+  cache_points_per_1m: "200",
+  cache_write_points_per_1m: "0",
+  call_points: "0",
   default_max_tokens: 2048,
   rpm_limit: 120,
   timeout_sec: 30,
@@ -67,10 +69,6 @@ const EMPTY_GROUP_FORM: RouteGroupUpsertPayload = {
 };
 
 function modelToPayload(m: ModelConfig): ModelUpsertPayload {
-  const callPts =
-    typeof m.call_points === "number"
-      ? m.call_points
-      : (m.call_price_micro ?? 0) / 1000;
   return {
     model_name: m.model_name,
     upstream_model: m.upstream_model,
@@ -78,11 +76,11 @@ function modelToPayload(m: ModelConfig): ModelUpsertPayload {
     upstream_url: m.upstream_url,
     api_key_env: m.api_key_env,
     billing_mode: m.billing_mode,
-    input_points_per_1m: m.input_points_per_1m ?? 0,
-    output_points_per_1m: m.output_points_per_1m ?? 0,
-    cache_points_per_1m: m.cache_points_per_1m ?? 0,
-    cache_write_points_per_1m: m.cache_write_points_per_1m ?? 0,
-    call_points: callPts,
+    input_points_per_1m: String(m.input_points_per_1m ?? "0"),
+    output_points_per_1m: String(m.output_points_per_1m ?? "0"),
+    cache_points_per_1m: String(m.cache_points_per_1m ?? "0"),
+    cache_write_points_per_1m: String(m.cache_write_points_per_1m ?? "0"),
+    call_points: String(m.call_points ?? "0"),
     default_max_tokens: m.default_max_tokens ?? 2048,
     rpm_limit: m.rpm_limit ?? 120,
     timeout_sec: m.timeout_sec ?? 30,
@@ -237,7 +235,7 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
     setTogglingGroupName(g.group_name);
     setError(null);
     try {
-      await upsertRouteGroup({ ...groupToPayload(g), is_enabled: !g.is_enabled });
+      await patchRouteGroupEnabled(g.group_name, !g.is_enabled);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
@@ -317,7 +315,7 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
     setTogglingModelName(m.model_name);
     setError(null);
     try {
-      await upsertModel({ ...modelToPayload(m), is_enabled: !m.is_enabled });
+      await patchModelEnabled(m.model_name, !m.is_enabled);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "操作失败");
@@ -587,10 +585,6 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                 </tr>
               ) : (
                 models.map((m) => {
-                  const callPts =
-                    typeof m.call_points === "number"
-                      ? m.call_points
-                      : (m.call_price_micro ?? 0) / 1000;
                   const tiers = m.allowed_tiers ?? [];
                   const tierText =
                     tiers.length >= 2 ? "全部" : tiers[0] === "pro" ? "仅 pro" : "basic";
@@ -613,14 +607,14 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                       {m.billing_mode === "per_token" ? (
                         <>
                           <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap">
-                            {m.input_points_per_1m.toLocaleString("zh-CN")}
+                            {formatPoints(m.input_points_per_1m, 8)}
                           </td>
                           <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap">
-                            {m.output_points_per_1m.toLocaleString("zh-CN")}
+                            {formatPoints(m.output_points_per_1m, 8)}
                           </td>
                           <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#006265] whitespace-nowrap">
-                            {(m.cache_points_per_1m ?? 0).toLocaleString("zh-CN")} /{" "}
-                            {(m.cache_write_points_per_1m ?? 0).toLocaleString("zh-CN")}
+                            {formatPoints(m.cache_points_per_1m, 8)} /{" "}
+                            {formatPoints(m.cache_write_points_per_1m, 8)}
                           </td>
                         </>
                       ) : (
@@ -628,12 +622,12 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                           colSpan={3}
                           className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#202124] whitespace-nowrap"
                         >
-                          {formatPoints(callPts, 3)} 积分 / 次
+                          {formatPoints(m.call_points, 8)} 积分 / 次
                         </td>
                       )}
 
                       <td className="py-2.5 px-3 num-mono text-[12px] text-[#62666c] whitespace-nowrap">
-                        {m.rpm_limit} RPM · {tierText}
+                        {m.rpm_limit === 0 ? "不限 RPM" : `${m.rpm_limit} RPM`} · {tierText}
                       </td>
 
                       <td className="py-2.5 px-3 text-center">
@@ -1060,15 +1054,17 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
 
               <div className="grid grid-cols-3 gap-3 pt-2 border-t border-[#dedfd7]">
                 <div>
-                  <label className="block text-[12px] text-[#62666c] mb-1">限流 (RPM)</label>
+                  <label className="block text-[12px] text-[#62666c] mb-1">
+                    限流 (RPM，0不限)
+                  </label>
                   <input
                     type="number"
-                    min={1}
+                    min={0}
                     value={modelForm.rpm_limit}
                     onChange={(e) =>
                       setModelForm((p) => ({
                         ...p,
-                        rpm_limit: Math.max(1, parseInt(e.target.value || "120", 10)),
+                        rpm_limit: Math.max(0, parseInt(e.target.value || "0", 10)),
                       }))
                     }
                     className="gw-input num-mono"
@@ -1166,14 +1162,12 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         value={modelForm.input_points_per_1m}
                         onChange={(e) =>
                           setModelForm((p) => ({
                             ...p,
-                            input_points_per_1m: Math.max(
-                              0,
-                              parseInt(e.target.value || "0", 10)
-                            ),
+                            input_points_per_1m: e.target.value,
                           }))
                         }
                         className="gw-input num-mono"
@@ -1186,14 +1180,12 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         value={modelForm.output_points_per_1m}
                         onChange={(e) =>
                           setModelForm((p) => ({
                             ...p,
-                            output_points_per_1m: Math.max(
-                              0,
-                              parseInt(e.target.value || "0", 10)
-                            ),
+                            output_points_per_1m: e.target.value,
                           }))
                         }
                         className="gw-input num-mono"
@@ -1206,14 +1198,12 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         value={modelForm.cache_points_per_1m}
                         onChange={(e) =>
                           setModelForm((p) => ({
                             ...p,
-                            cache_points_per_1m: Math.max(
-                              0,
-                              parseInt(e.target.value || "0", 10)
-                            ),
+                            cache_points_per_1m: e.target.value,
                           }))
                         }
                         className="gw-input num-mono"
@@ -1226,15 +1216,13 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         title="0 表示按普通输入单价计费"
                         value={modelForm.cache_write_points_per_1m}
                         onChange={(e) =>
                           setModelForm((p) => ({
                             ...p,
-                            cache_write_points_per_1m: Math.max(
-                              0,
-                              parseInt(e.target.value || "0", 10)
-                            ),
+                            cache_write_points_per_1m: e.target.value,
                           }))
                         }
                         className="gw-input num-mono"
@@ -1242,7 +1230,7 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                     </div>
                     <div>
                       <label className="block text-[12px] text-[#62666c] mb-1">
-                        预扣上限 Tokens
+                        默认输出估值 Tokens
                       </label>
                       <input
                         type="number"
@@ -1269,12 +1257,12 @@ export default function ModelsTab({ refreshKey }: ModelsTabProps) {
                     <input
                       type="number"
                       min={0}
-                      step="0.001"
+                      step="any"
                       value={modelForm.call_points}
                       onChange={(e) =>
                         setModelForm((p) => ({
                           ...p,
-                          call_points: Math.max(0, Number(e.target.value) || 0),
+                          call_points: e.target.value,
                         }))
                       }
                       className="gw-input num-mono"

@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowRight, RefreshCw, Search } from "lucide-react";
 import {
   type AnomalyAlert,
-  type LogStatus,
   type OverviewStats,
   type UsageLog,
   type UserAccount,
@@ -12,8 +11,8 @@ import {
   fetchUsers,
   formatDateTime,
   formatPoints,
+  patchUser,
   resolveAlert,
-  upsertUser,
 } from "../api";
 
 interface OverviewTabProps {
@@ -25,16 +24,20 @@ const DEFAULT_STATS: OverviewStats = {
   today_fallback_count: 0,
   today_failed_count: 0,
   today_total_tokens: 0,
-  today_cost_micro: 0,
-  today_cost_points: 0,
+  today_cost_points: "0",
   active_models_count: 0,
   unresolved_alerts_count: 0,
 };
 
-const STATUS_LABEL: Record<LogStatus, { text: string; cls: string }> = {
-  settled: { text: "成功", cls: "pill pill-success" },
-  failed: { text: "失败", cls: "pill pill-error" },
-};
+function getLogStatusMeta(log: UsageLog): { text: string; cls: string } {
+  if (log.status === "settled" && log.error_msg) {
+    return { text: "部分输出", cls: "pill pill-warning" };
+  }
+  if (log.status === "settled") {
+    return { text: "成功", cls: "pill pill-success" };
+  }
+  return { text: "失败", cls: "pill pill-error" };
+}
 
 export default function OverviewTab({ refreshKey }: OverviewTabProps) {
   const [stats, setStats] = useState<OverviewStats>(DEFAULT_STATS);
@@ -50,6 +53,8 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
   const [resolvingId, setResolvingId] = useState<number | null>(null);
   const [disablingUser, setDisablingUser] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const initialAlertsMountedRef = useRef(false);
 
   const loadUsersIndex = useCallback(async () => {
     try {
@@ -108,7 +113,26 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshKey, onlyUnresolved]);
+  }, [refreshKey]);
+
+  useEffect(() => {
+    if (!initialAlertsMountedRef.current) {
+      initialAlertsMountedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const alertRes = await fetchAlerts(onlyUnresolved, 50);
+        if (!cancelled) setAlerts(alertRes.items ?? []);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "预警刷新失败");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [onlyUnresolved]);
 
   const handleResolveAlert = async (alertId: number) => {
     setResolvingId(alertId);
@@ -127,17 +151,7 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
     setDisablingUser(alert.user_id);
     setError(null);
     try {
-      let currentMap = usersMap;
-      if (!currentMap[alert.user_id]) currentMap = await loadUsersIndex();
-      const existing = currentMap[alert.user_id];
-      await upsertUser({
-        user_id: alert.user_id,
-        display_name: existing?.display_name ?? alert.user_id,
-        tier: existing?.tier ?? "basic",
-        daily_limit_points: existing?.daily_limit_points ?? 50000,
-        alert_5m_tokens: existing?.alert_5m_tokens ?? alert.threshold_tokens,
-        is_enabled: false,
-      });
+      await patchUser(alert.user_id, { is_enabled: false });
       await loadUsersIndex();
     } catch (err) {
       setError(err instanceof Error ? err.message : "禁用失败");
@@ -198,7 +212,7 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
         <div className="gw-card px-4 py-3.5">
           <div className="text-[12px] text-[#62666c]">今日消耗积分</div>
           <div className="num-mono text-[24px] font-semibold text-[#202124] mt-1.5 leading-none">
-            {loading ? "-" : formatPoints(stats.today_cost_points, 3)}
+            {loading ? "-" : formatPoints(stats.today_cost_points, 8)}
           </div>
         </div>
 
@@ -368,10 +382,7 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
                   const routed = Boolean(
                     log.actual_model && log.actual_model !== log.requested_model
                   );
-                  const st = STATUS_LABEL[log.status] ?? {
-                    text: log.status,
-                    cls: "pill pill-muted",
-                  };
+                  const st = getLogStatusMeta(log);
                   return (
                     <tr key={log.request_id} className="hover:bg-[#ecfafa] transition-colors">
                       <td className="py-2.5 px-4 num-mono text-[12px] text-[#62666c] whitespace-nowrap">
@@ -439,7 +450,7 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
                         )}
                       </td>
                       <td className="py-2.5 px-4 text-right num-mono font-medium text-[#202124]">
-                        {formatPoints(log.cost_points, 3)}
+                        {formatPoints(log.cost_points, 8)}
                       </td>
                       <td className="py-2.5 px-4 text-right num-mono text-[12px] text-[#62666c] whitespace-nowrap">
                         {Math.round(log.latency_ms)} ms
