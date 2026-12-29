@@ -40,14 +40,14 @@ end
 return total
 """
 
-# Atomic daily quota increment (only when cache key exists; else Python backfills from PG)
-_INCR_DAY_QUOTA_LUA = """
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    local v = redis.call('INCRBY', KEYS[1], ARGV[1])
-    redis.call('EXPIRE', KEYS[1], ARGV[2])
-    return v
+# Atomic bounded enqueue: return 0 when pending list reaches max_pending (caller falls back to sync PG)
+_ENQUEUE_CAPPED_LUA = """
+local max_len = tonumber(ARGV[2])
+if max_len and max_len > 0 and redis.call('LLEN', KEYS[1]) >= max_len then
+    return 0
 end
-return -1
+redis.call('LPUSH', KEYS[1], ARGV[1])
+return 1
 """
 
 # Atomic reserve / adjust inflight reservation with balance version guard
@@ -198,10 +198,6 @@ def _bal_ver_key(user_id: str) -> str:
     return f"llm:bal_ver:{user_id}"
 
 
-def _day_quota_key(user_id: str, ymd: str) -> str:
-    return f"llm:quota:day:{user_id}:{ymd}"
-
-
 def _win5m_keys(user_id: str, now: datetime | None = None) -> list[str]:
     base = now or datetime.now()
     return [
@@ -213,10 +209,6 @@ def _win5m_keys(user_id: str, now: datetime | None = None) -> list[str]:
 def today_local_start(now: datetime | None = None) -> datetime:
     dt = (now or datetime.now()).astimezone()
     return dt.replace(hour=0, minute=0, second=0, microsecond=0)
-
-
-def today_ymd(now: datetime | None = None) -> str:
-    return (now or datetime.now()).strftime("%Y%m%d")
 
 
 def to_decimal_points(val: Any) -> Decimal:
@@ -559,56 +551,10 @@ async def get_users_inflight_points(redis: Any, user_ids: list[str]) -> dict[str
     }
 
 
-async def ensure_today_used_points(
-    pool: AsyncConnectionPool,
-    redis: Any,
-    user_id: str,
-) -> Decimal:
-    day_key = _day_quota_key(user_id, today_ymd())
-    cached = await redis.get(day_key)
-    if cached is not None:
-        return max(Decimal("0"), _redis_int_to_points(cached))
-
-    async with pool.connection() as conn:
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(
-                """
-                SELECT COALESCE(SUM(cost_points), 0) AS s
-                FROM llm_usage_log
-                WHERE user_id = %s AND status = 'settled' AND created_at >= %s
-                """,
-                (user_id, today_local_start()),
-            )
-            row = await cur.fetchone()
-    val = max(Decimal("0"), to_decimal_points(row["s"])) if row is not None else Decimal("0")
-    val_int = _points_to_redis_int(val)
-    was_set = await redis.set(day_key, str(val_int), nx=True, ex=172800)
-    if not was_set:
-        latest = await redis.get(day_key)
-        if latest is not None:
-            return max(Decimal("0"), _redis_int_to_points(latest))
-    return val
-
-
-async def record_day_quota_points(
-    pool: AsyncConnectionPool,
-    redis: Any,
-    user_id: str,
-    cost_points: Decimal,
-) -> None:
-    if cost_points <= 0:
-        return
-    day_key = _day_quota_key(user_id, today_ymd())
-    delta_int = _points_to_redis_int(cost_points)
-    res = int(await redis.eval(_INCR_DAY_QUOTA_LUA, 1, day_key, delta_int, 172800))
-    if res < 0:
-        await ensure_today_used_points(pool, redis, user_id)
-
-
-async def _fetch_fresh_account_limits(
+async def _fetch_fresh_account_budget(
     pool: AsyncConnectionPool,
     user_id: str,
-) -> tuple[Decimal, Decimal]:
+) -> tuple[Decimal, Decimal, Decimal]:
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
@@ -620,12 +566,24 @@ async def _fetch_fresh_account_limits(
                 (user_id,),
             )
             row = await cur.fetchone()
-    if row is None:
-        raise HTTPException(status_code=403, detail="User account not found")
-    return (
-        to_decimal_points(row["balance_points"]),
-        to_decimal_points(row["daily_limit_points"]),
-    )
+            if row is None:
+                raise HTTPException(status_code=403, detail="User account not found")
+            balance_pts = to_decimal_points(row["balance_points"])
+            daily_limit_pts = to_decimal_points(row["daily_limit_points"])
+            today_used_pts = Decimal("0")
+            if daily_limit_pts > 0:
+                await cur.execute(
+                    """
+                    SELECT COALESCE(SUM(cost_points), 0) AS s
+                    FROM llm_usage_log
+                    WHERE user_id = %s AND status = 'settled' AND created_at >= %s
+                    """,
+                    (user_id, today_local_start()),
+                )
+                used_row = await cur.fetchone()
+                if used_row is not None:
+                    today_used_pts = max(Decimal("0"), to_decimal_points(used_row["s"]))
+    return balance_pts, daily_limit_pts, today_used_pts
 
 
 async def _apply_inflight_budget(
@@ -643,14 +601,13 @@ async def _apply_inflight_budget(
 
     for _attempt in range(_BALANCE_VERSION_RETRY_LIMIT):
         expected_ver = await redis.get(_bal_ver_key(user_id)) or "0"
-        balance_pts, daily_limit_pts = await _fetch_fresh_account_limits(pool, user_id)
+        balance_pts, daily_limit_pts, today_used_pts = await _fetch_fresh_account_budget(pool, user_id)
 
         if balance_pts <= 0:
             raise HTTPException(status_code=402, detail="Insufficient points balance")
         if is_fixed_call_price and balance_pts < est:
             raise HTTPException(status_code=402, detail="Insufficient points balance")
 
-        today_used_pts = await ensure_today_used_points(pool, redis, user_id)
         if daily_limit_pts > 0 and (
             today_used_pts >= daily_limit_pts
             or (is_fixed_call_price and today_used_pts + est > daily_limit_pts)
@@ -1013,16 +970,7 @@ async def apply_settlement_job(
             logger.warning("bump_balance_version failed user={}: {}", job.user_id, exc)
 
         if duplicate:
-            try:
-                await redis.delete(_day_quota_key(job.user_id, today_ymd()))
-            except Exception as exc:
-                logger.warning("day quota invalidate failed on duplicate user={}: {}", job.user_id, exc)
             return Decimal("0")
-
-        try:
-            await record_day_quota_points(pool, redis, job.user_id, cost_points)
-        except Exception as exc:
-            logger.warning("record_day_quota_points failed user={}: {}", job.user_id, exc)
 
         total_tokens = p_tok + c_tok
         if total_tokens > 0:
@@ -1062,9 +1010,19 @@ async def apply_settlement_job(
     finally:
         if committed or release_on_error:
             if job.reservation is not None:
-                await job.reservation.release()
-            else:
-                await release_inflight_by_id(redis, job.user_id, job.request_id)
+                job.reservation.stop_renewal()
+            try:
+                if job.reservation is not None:
+                    await job.reservation.release()
+                else:
+                    await release_inflight_by_id(redis, job.user_id, job.request_id)
+            except Exception as exc:
+                logger.warning(
+                    "Inflight release failed after settlement user={} request_id={}: {}",
+                    job.user_id,
+                    job.request_id,
+                    exc,
+                )
 
 
 class SettlementQueue:
@@ -1075,12 +1033,14 @@ class SettlementQueue:
         *,
         worker_count: int = 4,
         max_retries: int = 3,
+        max_pending: int = 2000,
         key_prefix: str = "llm:settle",
     ) -> None:
         self.pool = pool
         self.redis = redis
         self.worker_count = max(1, int(worker_count))
         self.max_retries = max(0, int(max_retries))
+        self.max_pending = max(0, int(max_pending))
         self.pending_key = f"{key_prefix}:pending"
         self.processing_key = f"{key_prefix}:processing"
         self.dlq_key = f"{key_prefix}:dlq"
@@ -1230,11 +1190,35 @@ class SettlementQueue:
         if job.reservation is not None:
             self._reservations[job.request_id] = job.reservation
         payload = job.to_json()
+        fallback_reason: str | None = None
         try:
-            await self.redis.lpush(self.pending_key, payload)
-        except Exception:
+            enqueued = int(
+                await self.redis.eval(
+                    _ENQUEUE_CAPPED_LUA,
+                    1,
+                    self.pending_key,
+                    payload,
+                    self.max_pending,
+                )
+            )
+            if enqueued == 0:
+                fallback_reason = f"pending queue full (>={self.max_pending})"
+        except Exception as exc:
+            fallback_reason = f"redis error: {exc}"
+
+        if fallback_reason is not None:
             self._reservations.pop(job.request_id, None)
-            raise
+            logger.warning(
+                "Settlement enqueue fell back to sync PG ({}) request_id={} user_id={}",
+                fallback_reason,
+                job.request_id,
+                job.user_id,
+            )
+            await apply_settlement_job(self.pool, self.redis, job)
+            if job.reservation is not None:
+                job.reservation.handoff_to_worker()
+            return
+
         if job.reservation is not None:
             job.reservation.handoff_to_worker()
         self._wake_event.set()

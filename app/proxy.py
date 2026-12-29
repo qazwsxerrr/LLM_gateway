@@ -349,6 +349,29 @@ def _extract_non_stream_usage(
     return p_tok, c_tok, 0, 0, "tiktoken_fallback"
 
 
+def _has_nonempty_tool_call(tc: Any) -> bool:
+    if not isinstance(tc, dict):
+        return False
+    tc_id = tc.get("id")
+    if isinstance(tc_id, str) and tc_id.strip():
+        return True
+    fn = tc.get("function")
+    if isinstance(fn, dict):
+        name = fn.get("name")
+        args = fn.get("arguments")
+        if (isinstance(name, str) and name.strip()) or (isinstance(args, str) and args):
+            return True
+    return False
+
+
+def _has_nonempty_function_call(fc: Any) -> bool:
+    if not isinstance(fc, dict):
+        return False
+    name = fc.get("name")
+    args = fc.get("arguments")
+    return (isinstance(name, str) and bool(name.strip())) or (isinstance(args, str) and bool(args))
+
+
 def _validate_non_stream_chat_payload(data: Any) -> str | None:
     if not isinstance(data, dict):
         return "Chat HTTP 200 response must be a JSON object"
@@ -363,11 +386,18 @@ def _validate_non_stream_chat_payload(data: Any) -> str | None:
             if isinstance(choice.get("text"), str) and choice["text"]:
                 return None
             msg = choice.get("message")
-            if isinstance(msg, dict) and any(
-                msg.get(k)
-                for k in ("content", "reasoning_content", "refusal", "tool_calls", "function_call")
-            ):
-                return None
+            if isinstance(msg, dict):
+                if any(
+                    isinstance(msg.get(k), str) and bool(msg[k])
+                    for k in ("content", "reasoning_content", "refusal")
+                ):
+                    return None
+                if isinstance(msg.get("content"), list) and len(msg["content"]) > 0:
+                    return None
+                if any(_has_nonempty_tool_call(tc) for tc in (msg.get("tool_calls") or [])):
+                    return None
+                if _has_nonempty_function_call(msg.get("function_call")):
+                    return None
     return "Chat HTTP 200 response missing valid choices/content"
 
 
@@ -426,9 +456,14 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
 
     if obj.get("type") in ("response.completed", "message_stop"):
         state.saw_finish_reason = True
-        state.saw_valid_event = True
     elif obj.get("type") == "content_block_delta":
-        state.saw_valid_event = True
+        delta_obj = obj.get("delta")
+        if isinstance(delta_obj, dict):
+            for key in ("text", "partial_json", "thinking"):
+                val = delta_obj.get(key)
+                if isinstance(val, str) and val:
+                    state.collected_parts.append(val)
+                    state.saw_valid_event = True
 
     if isinstance(obj.get("delta"), str) and obj["delta"]:
         state.collected_parts.append(obj["delta"])
@@ -439,7 +474,6 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
             continue
         if choice.get("finish_reason"):
             state.saw_finish_reason = True
-            state.saw_valid_event = True
         if isinstance(choice.get("text"), str) and choice["text"]:
             state.collected_parts.append(choice["text"])
             state.saw_valid_event = True
@@ -451,12 +485,13 @@ def _parse_sse_line(raw_line: str, state: _SseParseState) -> None:
                     state.collected_parts.append(val)
                     state.saw_valid_event = True
             for tc in delta.get("tool_calls") or []:
-                state.saw_valid_event = True
+                if _has_nonempty_tool_call(tc):
+                    state.saw_valid_event = True
                 fn = (tc.get("function") if isinstance(tc, dict) else None) or {}
                 if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                     state.collected_parts.append(fn["arguments"])
             fc = delta.get("function_call")
-            if isinstance(fc, dict) and fc:
+            if _has_nonempty_function_call(fc):
                 state.saw_valid_event = True
                 if isinstance(fc.get("arguments"), str) and fc["arguments"]:
                     state.collected_parts.append(fc["arguments"])
@@ -778,6 +813,7 @@ async def proxy_request(
                     first_read_err: str | None = None
                     first_read_exc_status = 502
 
+                    stop_leading = False
                     try:
                         async for chunk in raw_iter:
                             if not chunk:
@@ -788,12 +824,15 @@ async def proxy_request(
                             while "\n" in line_buf:
                                 line, line_buf = line_buf.split("\n", 1)
                                 _parse_sse_line(line, state)
-                            if (
-                                state.saw_valid_event
-                                or state.first_error_msg is not None
-                                or state.invalid_json_err is not None
-                                or state.saw_done
-                            ):
+                                if (
+                                    state.saw_valid_event
+                                    or state.first_error_msg is not None
+                                    or state.invalid_json_err is not None
+                                    or state.saw_done
+                                ):
+                                    stop_leading = True
+                                    break
+                            if stop_leading:
                                 break
                             if leading_bytes > _MAX_LEADING_SSE_BYTES:
                                 first_read_err = "Exceeded leading SSE comment limit"
@@ -916,6 +955,9 @@ async def proxy_request(
                                 _parse_sse_line(line, state)
 
                         try:
+                            while "\n" in line_buf:
+                                line, line_buf = line_buf.split("\n", 1)
+                                _parse_sse_line(line, state)
                             while not disconnect_event.is_set() and not state.saw_done:
                                 next_task: asyncio.Task[bytes | None] = asyncio.create_task(
                                     anext(raw_iter, None)
@@ -1015,6 +1057,9 @@ async def proxy_request(
                                 tail = decoder.decode(b"", final=True)
                                 if tail:
                                     line_buf += tail
+                                while "\n" in line_buf:
+                                    line, line_buf = line_buf.split("\n", 1)
+                                    _parse_sse_line(line, state)
                                 if line_buf.strip():
                                     _parse_sse_line(line_buf, state)
                                     line_buf = ""

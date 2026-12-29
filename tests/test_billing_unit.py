@@ -48,12 +48,17 @@ def test_usage_validation_and_routing() -> None:
 
     assert _validate_non_stream_chat_payload({}) is not None
     assert _validate_non_stream_chat_payload({"choices": []}) is not None
+    assert _validate_non_stream_chat_payload({"choices": [{"message": {"role": "assistant", "tool_calls": [{}]}}]}) is not None
     assert _validate_non_stream_chat_payload({"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]}}]}) is None
 
-    s_err, s_ref = _SseParseState(), _SseParseState()
+    s_err, s_fin, s_tc, s_ref = _SseParseState(), _SseParseState(), _SseParseState(), _SseParseState()
     _parse_sse_line('data: {"type":"error","message":"boom"}', s_err)
+    _parse_sse_line('data: {"choices":[{"finish_reason":"stop"}]}', s_fin)
+    _parse_sse_line('data: {"choices":[{"delta":{"tool_calls":[{}]}}]}', s_tc)
     _parse_sse_line('data: {"choices":[{"delta":{"refusal":"Sorry"}}]}', s_ref)
-    assert not s_err.saw_valid_event and s_err.first_error_msg == "boom" and s_ref.saw_valid_event
+    assert not s_err.saw_valid_event and s_err.first_error_msg == "boom"
+    assert s_fin.saw_finish_reason and not s_fin.saw_valid_event
+    assert not s_tc.saw_valid_event and s_ref.saw_valid_event
 
     assert [_classify_http_status(c) for c in (401, 503, 400, 200)] == ["fallback_now", "retryable", "client_error", "ok"]
     assert _extract_payload_error({"error": {"message": "err"}}) == "err"

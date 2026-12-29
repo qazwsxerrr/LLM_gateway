@@ -126,13 +126,14 @@ async def test_chat_fallback_and_billing(env_ctx: dict[str, Any]) -> None:
     await _insert_group(pool, "g_exp", "m_bad", ["m_exp"])
     api_key = await _create_user(pool, "u_chat", balance="100")
     exp_hits = 0
+    bad_sse = {"chunk": b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'}
 
     def handler(req: httpx.Request) -> httpx.Response:
         nonlocal exp_hits
         is_stream = bool(json.loads(req.content).get("stream"))
         if "bad.test" in str(req.url):
             if is_stream:
-                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_AsyncByteStream([b'data: {"type":"error","message":"boom"}\n\ndata: [DONE]\n\n']))
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_AsyncByteStream([bad_sse["chunk"]]))
             return httpx.Response(200, json={"error": {"message": "boom"}})
         if "exp.test" in str(req.url):
             exp_hits += 1
@@ -147,22 +148,29 @@ async def test_chat_fallback_and_billing(env_ctx: dict[str, Any]) -> None:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             hdr = {"Authorization": f"Bearer {api_key}"}
             assert (await client.post("/v1/chat/completions", headers=hdr, json={"model": "m_bad", "messages": [{"role": "user", "content": "hi"}]})).status_code == 502
-            for is_stream in (False, True):
-                r = await client.post("/v1/chat/completions", headers=hdr, json={"model": "g_fb", "stream": is_stream, "messages": [{"role": "user", "content": "hi"}]})
+            r = await client.post("/v1/chat/completions", headers=hdr, json={"model": "g_fb", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+            assert r.status_code == 200 and r.headers["X-Actual-Model"] == "m_good" and r.headers["X-Used-Fallback"] == "true"
+            for chunk in (
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\ndata: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                b'data: {"type":"error","message":"boom"}\n\ndata: {"choices":[{"delta":{"content":"later"}}]}\n\n',
+            ):
+                bad_sse["chunk"] = chunk
+                await env_ctx["redis"].delete("llm:cb:fail:m_bad", "llm:cb:open:m_bad", "llm:cb:probe:m_bad")
+                r = await client.post("/v1/chat/completions", headers=hdr, json={"model": "g_fb", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
                 assert r.status_code == 200 and r.headers["X-Actual-Model"] == "m_good" and r.headers["X-Used-Fallback"] == "true"
             assert (await client.post("/v1/chat/completions", headers=hdr, json={"model": "g_exp", "messages": [{"role": "user", "content": "hi"}]})).status_code == 402 and exp_hits == 0
         await drain_background_streams()
         await env_ctx["settlement_queue"].flush()
     finally:
         await http_client.aclose()
-    assert await _balance(pool, "u_chat") == Decimal("99.68000000")
+    assert await _balance(pool, "u_chat") == Decimal("99.52000000")
 
 
 @pytest.mark.asyncio
-async def test_inflight_and_settlement_recovery(env_ctx: dict[str, Any]) -> None:
+async def test_inflight_and_settlement_recovery(env_ctx: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     pool, redis = env_ctx["pool"], env_ctx["redis"]
-    await _create_user(pool, "u_rec", balance="10", daily_limit="0")
-    snap = {"user_id": "u_rec", "balance_points": Decimal("10"), "daily_limit_points": Decimal("0")}
+    await _create_user(pool, "u_rec", balance="10", daily_limit="9")
+    snap = {"user_id": "u_rec", "balance_points": Decimal("10"), "daily_limit_points": Decimal("9")}
     res1 = await reserve_inflight(pool, redis, request_id="req_r1", user=snap, estimate_points=Decimal("8"), is_fixed_call_price=True)
     res1.stop_renewal()
     assert (await get_users_inflight_points(redis, ["u_rec"]))["u_rec"] == Decimal("8.00000000")
@@ -180,6 +188,24 @@ async def test_inflight_and_settlement_recovery(env_ctx: dict[str, Any]) -> None
     finally:
         await sq.shutdown(timeout_sec=5.0)
     assert (await get_users_inflight_points(redis, ["u_rec"]))["u_rec"] == Decimal("0") and await _balance(pool, "u_rec") == Decimal("2.00000000")
+    assert await redis.keys("llm:quota:day:*") == []
+
+    with pytest.raises(HTTPException) as exc_day:
+        await reserve_inflight(pool, redis, request_id="req_day", user=snap, estimate_points=Decimal("2"), is_fixed_call_price=True)
+    assert exc_day.value.status_code == 429
+
+    orig_eval = redis.eval
+
+    async def boom_eval(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(redis, "eval", boom_eval)
+    try:
+        job_fb = SettlementJob(request_id="req_fb", user_id="u_rec", key_name="k", requested_model="m", actual_model="m", used_fallback=False, endpoint_type="chat", status="settled", billing_mode="per_call", call_points="1", units=1)
+        await env_ctx["settlement_queue"].submit(job_fb)
+    finally:
+        monkeypatch.setattr(redis, "eval", orig_eval)
+    assert await _balance(pool, "u_rec") == Decimal("1.00000000")
 
 
 @pytest.mark.asyncio

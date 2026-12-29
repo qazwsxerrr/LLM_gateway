@@ -11,14 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.auth import generate_api_key, require_admin, require_user
 from app.billing import (
-    _redis_int_to_points,
     bump_balance_version,
     format_points_str,
     get_users_inflight_points,
     quantize_points,
     to_decimal_points,
     today_local_start,
-    today_ymd,
 )
 from app.proxy import proxy_request
 from app.router_cfg import (
@@ -1025,7 +1023,6 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
     pool = request.app.state.pool
     redis = request.app.state.redis
     day_start = today_local_start()
-    ymd = today_ymd()
 
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
@@ -1056,23 +1053,15 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
                 for r in await cur.fetchall()
             }
 
-    redis_vals: list[Any] = []
     inflight_map: dict[str, Decimal] = {}
     if users:
         user_ids = [u["user_id"] for u in users]
-        keys = [f"llm:quota:day:{uid}:{ymd}" for uid in user_ids]
-        redis_vals = await redis.mget(keys)
         inflight_map = await get_users_inflight_points(redis, user_ids)
 
     items = []
-    for idx, u in enumerate(users):
+    for u in users:
         uid = u["user_id"]
-        r_val = (
-            _redis_int_to_points(redis_vals[idx])
-            if idx < len(redis_vals) and redis_vals[idx] is not None
-            else Decimal("0")
-        )
-        today_used_pts = max(r_val, pg_used.get(uid, Decimal("0")))
+        today_used_pts = pg_used.get(uid, Decimal("0"))
         frz_pts = inflight_map.get(uid, Decimal("0"))
         k_total, k_active = key_counts.get(uid, (0, 0))
         items.append(
