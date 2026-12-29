@@ -7,8 +7,10 @@ from typing import Any
 
 from cachetools import TTLCache
 from fastapi import HTTPException
+from loguru import logger
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+from redis.exceptions import RedisError
 
 from app.auth import check_model_tier
 
@@ -183,11 +185,14 @@ async def is_circuit_open(
 
 
 async def record_circuit_success(redis: Any, model_name: str) -> None:
-    await redis.delete(
-        _cb_fail_key(model_name),
-        _cb_open_key(model_name),
-        _cb_probe_key(model_name),
-    )
+    try:
+        await redis.delete(
+            _cb_fail_key(model_name),
+            _cb_open_key(model_name),
+            _cb_probe_key(model_name),
+        )
+    except RedisError as exc:
+        logger.warning("Failed to clear circuit state model={}: {}", model_name, exc)
 
 
 async def record_circuit_failure(
