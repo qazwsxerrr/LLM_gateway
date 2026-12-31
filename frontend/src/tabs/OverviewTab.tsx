@@ -250,7 +250,7 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
               <tr className="bg-[#f1f1ec] text-[#62666c] text-[12px] border-b border-[#dedfd7]">
                 <th className="py-2 px-4 font-medium">时间</th>
                 <th className="py-2 px-4 font-medium">用户</th>
-                <th className="py-2 px-4 font-medium">5分钟消耗 / 阈值</th>
+                <th className="py-2 px-4 font-medium">5分钟消耗 / 阈值 (积分)</th>
                 <th className="py-2 px-4 font-medium">模型</th>
                 <th className="py-2 px-4 font-medium">状态</th>
                 <th className="py-2 px-4 font-medium text-right">操作</th>
@@ -277,10 +277,10 @@ export default function OverviewTab({ refreshKey }: OverviewTabProps) {
                       </td>
                       <td className="py-2.5 px-4 num-mono text-[12.5px]">
                         <span className="font-semibold text-[#794406]">
-                          {alert.window_tokens.toLocaleString("zh-CN")}
+                          {formatPoints(alert.window_points, 8)}
                         </span>
                         <span className="text-[#62666c]">
-                          {" "}/ {alert.threshold_tokens.toLocaleString("zh-CN")}
+                          {" "}/ {formatPoints(alert.threshold_points, 8)}
                         </span>
                       </td>
                       <td className="py-2.5 px-4 num-mono text-[12.5px] text-[#202124]">

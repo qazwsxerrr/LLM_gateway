@@ -202,7 +202,7 @@ def _bal_ver_key(user_id: str) -> str:
 def _win5m_keys(user_id: str, now: datetime | None = None) -> list[str]:
     base = now or datetime.now()
     return [
-        f"llm:win5m:{user_id}:{(base - timedelta(minutes=i)).strftime('%Y%m%d%H%M')}"
+        f"llm:win5m_pts:{user_id}:{(base - timedelta(minutes=i)).strftime('%Y%m%d%H%M')}"
         for i in range(5)
     ]
 
@@ -848,7 +848,7 @@ async def apply_settlement_job(
                 cache_write_points_per_1m=job.cache_write_points_per_1m,
             )
 
-        alert_threshold = 0
+        alert_threshold = Decimal("0")
         duplicate = False
         async with pool.connection() as conn:
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -894,13 +894,15 @@ async def apply_settlement_job(
                         SET balance_points = balance_points - %s,
                             updated_at = NOW()
                         WHERE user_id = %s
-                        RETURNING balance_points, alert_5m_tokens
+                        RETURNING balance_points, alert_5m_points
                         """,
                         (cost_points, job.user_id),
                     )
                     acc_row = await cur.fetchone()
                     if acc_row is not None:
-                        alert_threshold = int(acc_row["alert_5m_tokens"])
+                        alert_threshold = quantize_points(
+                            to_decimal_points(acc_row["alert_5m_points"])
+                        )
             await conn.commit()
         committed = True
 
@@ -913,19 +915,25 @@ async def apply_settlement_job(
         if duplicate:
             return Decimal("0")
 
-        total_tokens = p_tok + c_tok
-        if total_tokens > 0:
+        if cost_points > 0:
             try:
                 keys = _win5m_keys(job.user_id)
-                win_tokens = int(await redis.eval(_WIN5M_SLIDING_LUA, len(keys), *keys, total_tokens, 360))
-                if alert_threshold > 0 and win_tokens > alert_threshold:
-                    cd_key = f"llm:alert_cd:{job.user_id}"
+                win_raw = await redis.eval(
+                    _WIN5M_SLIDING_LUA,
+                    len(keys),
+                    *keys,
+                    _points_to_redis_int(cost_points),
+                    360,
+                )
+                win_points = _redis_int_to_points(win_raw)
+                if alert_threshold > 0 and win_points > alert_threshold:
+                    cd_key = f"llm:alert_cd_pts:{job.user_id}"
                     if await redis.set(cd_key, "1", nx=True, ex=300):
                         logger.warning(
-                            "5m sliding token anomaly alert: user={} window_tokens={} threshold={} model={}",
+                            "5m sliding points anomaly alert: user={} window_points={} threshold={} model={}",
                             job.user_id,
-                            win_tokens,
-                            alert_threshold,
+                            format_points_str(win_points),
+                            format_points_str(alert_threshold),
                             job.actual_model,
                         )
                         async with pool.connection() as conn:
@@ -933,12 +941,12 @@ async def apply_settlement_job(
                                 await cur.execute(
                                     """
                                     INSERT INTO llm_anomaly_alert (
-                                        user_id, window_tokens, threshold_tokens, latest_model
+                                        user_id, window_points, threshold_points, latest_model
                                     ) VALUES (%s, %s, %s, %s)
                                     """,
                                     (
                                         job.user_id,
-                                        win_tokens,
+                                        win_points,
                                         alert_threshold,
                                         job.actual_model,
                                     ),

@@ -351,10 +351,15 @@ class UserCreatePayload(BaseModel):
     tier: Literal["basic", "pro"] = "basic"
     initial_balance_points: Decimal = Decimal("0")
     daily_limit_points: Decimal = Decimal("50000")
-    alert_5m_tokens: int = Field(default=100_000, ge=0)
+    alert_5m_points: Decimal = Decimal("5000")
     is_enabled: bool = True
 
-    @field_validator("initial_balance_points", "daily_limit_points", mode="before")
+    @field_validator(
+        "initial_balance_points",
+        "daily_limit_points",
+        "alert_5m_points",
+        mode="before",
+    )
     @classmethod
     def _validate_nonneg_points(cls, v: Any) -> Decimal:
         return _parse_points_input(v, allow_negative=False)
@@ -366,10 +371,10 @@ class UserPatchPayload(BaseModel):
     display_name: str | None = None
     tier: Literal["basic", "pro"] | None = None
     daily_limit_points: Decimal | None = None
-    alert_5m_tokens: int | None = Field(default=None, ge=0)
+    alert_5m_points: Decimal | None = None
     is_enabled: bool | None = None
 
-    @field_validator("daily_limit_points", mode="before")
+    @field_validator("daily_limit_points", "alert_5m_points", mode="before")
     @classmethod
     def _validate_optional_nonneg_points(cls, v: Any) -> Decimal | None:
         if v is None:
@@ -480,8 +485,8 @@ async def admin_list_alerts(
             {
                 "id": int(r["id"]),
                 "user_id": r["user_id"],
-                "window_tokens": int(r["window_tokens"]),
-                "threshold_tokens": int(r["threshold_tokens"]),
+                "window_points": format_points_str(r["window_points"]),
+                "threshold_points": format_points_str(r["threshold_points"]),
                 "latest_model": r["latest_model"],
                 "is_resolved": bool(r["is_resolved"]),
                 "created_at": _iso(r["created_at"]),
@@ -1073,7 +1078,7 @@ async def admin_list_users(request: Request) -> dict[str, Any]:
                 "frozen_points": format_points_str(frz_pts),
                 "daily_limit_points": format_points_str(u["daily_limit_points"]),
                 "today_used_points": format_points_str(today_used_pts),
-                "alert_5m_tokens": int(u["alert_5m_tokens"]),
+                "alert_5m_points": format_points_str(u["alert_5m_points"]),
                 "is_enabled": bool(u["is_enabled"]),
                 "keys_count": k_total,
                 "active_keys_count": k_active,
@@ -1110,7 +1115,7 @@ async def admin_create_user(
                 """
                 INSERT INTO llm_user_account (
                     user_id, display_name, tier, balance_points, daily_limit_points,
-                    alert_5m_tokens, is_enabled, updated_at
+                    alert_5m_points, is_enabled, updated_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
                 RETURNING *
                 """,
@@ -1120,7 +1125,7 @@ async def admin_create_user(
                     body.tier,
                     init_bal,
                     body.daily_limit_points,
-                    int(body.alert_5m_tokens),
+                    body.alert_5m_points,
                     bool(body.is_enabled),
                 ),
             )
@@ -1148,7 +1153,7 @@ async def admin_create_user(
             "frozen_points": "0",
             "daily_limit_points": format_points_str(saved["daily_limit_points"]),
             "today_used_points": "0",
-            "alert_5m_tokens": int(saved["alert_5m_tokens"]),
+            "alert_5m_points": format_points_str(saved["alert_5m_points"]),
             "is_enabled": bool(saved["is_enabled"]),
             "keys_count": 0,
             "active_keys_count": 0,
@@ -1178,9 +1183,9 @@ async def admin_patch_user(
     if body.daily_limit_points is not None:
         updates.append("daily_limit_points = %s")
         params.append(body.daily_limit_points)
-    if body.alert_5m_tokens is not None:
-        updates.append("alert_5m_tokens = %s")
-        params.append(int(body.alert_5m_tokens))
+    if body.alert_5m_points is not None:
+        updates.append("alert_5m_points = %s")
+        params.append(body.alert_5m_points)
     if body.is_enabled is not None:
         updates.append("is_enabled = %s")
         params.append(bool(body.is_enabled))
@@ -1218,7 +1223,7 @@ async def admin_patch_user(
             "balance_points": format_points_str(saved["balance_points"]),
             "frozen_points": format_points_str(frz_pts),
             "daily_limit_points": format_points_str(saved["daily_limit_points"]),
-            "alert_5m_tokens": int(saved["alert_5m_tokens"]),
+            "alert_5m_points": format_points_str(saved["alert_5m_points"]),
             "is_enabled": bool(saved["is_enabled"]),
             "updated_at": _iso(saved["updated_at"]),
         },
@@ -1309,7 +1314,7 @@ async def admin_adjust_balance(
             "balance_points": format_points_str(saved_user["balance_points"]),
             "frozen_points": format_points_str(frz_pts),
             "daily_limit_points": format_points_str(saved_user["daily_limit_points"]),
-            "alert_5m_tokens": int(saved_user["alert_5m_tokens"]),
+            "alert_5m_points": format_points_str(saved_user["alert_5m_points"]),
             "is_enabled": bool(saved_user["is_enabled"]),
             "updated_at": _iso(saved_user["updated_at"]),
         },

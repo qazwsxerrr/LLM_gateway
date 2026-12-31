@@ -21,8 +21,8 @@ export interface OverviewResponse {
 export interface AnomalyAlert {
   id: number;
   user_id: string;
-  window_tokens: number;
-  threshold_tokens: number;
+  window_points: string;
+  threshold_points: string;
   latest_model: string;
   is_resolved: boolean;
   created_at: string;
@@ -139,7 +139,7 @@ export interface UserAccount {
   frozen_points: string;
   daily_limit_points: string;
   today_used_points: string;
-  alert_5m_tokens: number;
+  alert_5m_points: string;
   keys_count: number;
   active_keys_count: number;
   is_enabled: boolean;
@@ -158,7 +158,7 @@ export interface UserCreatePayload {
   tier: UserTier;
   initial_balance_points: string;
   daily_limit_points: string;
-  alert_5m_tokens: number;
+  alert_5m_points: string;
   is_enabled: boolean;
 }
 
@@ -166,7 +166,7 @@ export interface UserPatchPayload {
   display_name?: string;
   tier?: UserTier;
   daily_limit_points?: string;
-  alert_5m_tokens?: number;
+  alert_5m_points?: string;
   is_enabled?: boolean;
 }
 

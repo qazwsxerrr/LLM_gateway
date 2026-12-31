@@ -57,7 +57,7 @@ async def _create_user(pool: AsyncConnectionPool, user_id: str, balance: str = "
     raw_key, key_hash, key_masked = generate_api_key()
     async with pool.connection() as conn, conn.cursor() as cur:
         await cur.execute(
-            "INSERT INTO llm_user_account (user_id, display_name, tier, balance_points, daily_limit_points, alert_5m_tokens) VALUES (%s, %s, 'pro', %s, %s, 100000)",
+            "INSERT INTO llm_user_account (user_id, display_name, tier, balance_points, daily_limit_points, alert_5m_points) VALUES (%s, %s, 'pro', %s, %s, 5000)",
             (user_id, user_id, Decimal(balance), Decimal(daily_limit)),
         )
         await cur.execute("INSERT INTO llm_api_key (user_id, key_name, key_hash, key_masked) VALUES (%s, 'test-key', %s, %s)", (user_id, key_hash, key_masked))

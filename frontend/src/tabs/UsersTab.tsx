@@ -30,7 +30,7 @@ interface UserProfileModalState {
   tier: UserTier;
   initial_balance_points: string;
   daily_limit_points: string;
-  alert_5m_tokens: number;
+  alert_5m_points: string;
   is_enabled: boolean;
 }
 
@@ -49,7 +49,7 @@ const INITIAL_NEW_USER: UserProfileModalState = {
   tier: "basic",
   initial_balance_points: "10000",
   daily_limit_points: "50000",
-  alert_5m_tokens: 100000,
+  alert_5m_points: "5000",
   is_enabled: true,
 };
 
@@ -132,7 +132,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
       tier: u.tier,
       initial_balance_points: "0",
       daily_limit_points: u.daily_limit_points,
-      alert_5m_tokens: u.alert_5m_tokens,
+      alert_5m_points: u.alert_5m_points,
       is_enabled: u.is_enabled,
     });
   };
@@ -166,7 +166,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
           tier: userModal.tier,
           initial_balance_points: userModal.initial_balance_points.trim() || "0",
           daily_limit_points: userModal.daily_limit_points.trim() || "50000",
-          alert_5m_tokens: userModal.alert_5m_tokens,
+          alert_5m_points: userModal.alert_5m_points.trim() || "5000",
           is_enabled: userModal.is_enabled,
         });
       } else {
@@ -174,7 +174,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
           display_name: userModal.display_name.trim() || uid,
           tier: userModal.tier,
           daily_limit_points: userModal.daily_limit_points.trim() || "0",
-          alert_5m_tokens: userModal.alert_5m_tokens,
+          alert_5m_points: userModal.alert_5m_points.trim() || "0",
           is_enabled: userModal.is_enabled,
         });
       }
@@ -373,7 +373,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                 <th className="py-2 px-3 font-medium">套餐</th>
                 <th className="py-2 px-3 font-medium text-right">积分余额</th>
                 <th className="py-2 px-3 font-medium text-right">今日已用 / 日限额</th>
-                <th className="py-2 px-3 font-medium text-right">5分钟预警 (Tokens)</th>
+                <th className="py-2 px-3 font-medium text-right">5分钟预警 (积分)</th>
                 <th className="py-2 px-3 font-medium text-center">子密钥</th>
                 <th className="py-2 px-3 font-medium text-center">启用</th>
                 <th className="py-2 px-4 font-medium text-right">操作</th>
@@ -437,7 +437,7 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                       </td>
 
                       <td className="py-2.5 px-3 text-right num-mono text-[12.5px] text-[#62666c] whitespace-nowrap">
-                        {u.alert_5m_tokens.toLocaleString("zh-CN")}
+                        {formatPoints(u.alert_5m_points, 8)}
                       </td>
 
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
@@ -611,23 +611,16 @@ export default function UsersTab({ refreshKey }: UsersTabProps) {
                 </div>
                 <div>
                   <label className="block text-[12px] text-[#62666c] mb-1">
-                    5分钟预警 (Tokens)
+                    5分钟预警 (积分)
                   </label>
                   <input
                     type="number"
                     min={0}
-                    value={userModal.alert_5m_tokens}
+                    step="any"
+                    value={userModal.alert_5m_points}
                     onChange={(e) =>
                       setUserModal((p) =>
-                        p
-                          ? {
-                              ...p,
-                              alert_5m_tokens: Math.max(
-                                0,
-                                parseInt(e.target.value || "0", 10)
-                              ),
-                            }
-                          : p
+                        p ? { ...p, alert_5m_points: e.target.value } : p
                       )
                     }
                     className="gw-input num-mono"

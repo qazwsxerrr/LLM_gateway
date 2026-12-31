@@ -51,7 +51,7 @@ DDL_STATEMENTS = [
         tier TEXT NOT NULL DEFAULT 'basic' CHECK (tier IN ('basic', 'pro')),
         balance_points NUMERIC(24, 8) NOT NULL DEFAULT 0,
         daily_limit_points NUMERIC(24, 8) NOT NULL DEFAULT 50000,
-        alert_5m_tokens BIGINT NOT NULL DEFAULT 100000,
+        alert_5m_points NUMERIC(24, 8) NOT NULL DEFAULT 5000,
         is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
@@ -126,8 +126,8 @@ DDL_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS llm_anomaly_alert (
         id BIGSERIAL PRIMARY KEY,
         user_id TEXT NOT NULL,
-        window_tokens BIGINT NOT NULL,
-        threshold_tokens BIGINT NOT NULL,
+        window_points NUMERIC(24, 8) NOT NULL,
+        threshold_points NUMERIC(24, 8) NOT NULL,
         latest_model TEXT NOT NULL,
         is_resolved BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -323,9 +323,9 @@ async def ensure_tables(
     ]
 
     seed_users = [
-        ("u_common", "普通用户", "basic", Decimal("10000"), Decimal("50000"), 100_000),
-        ("u_analyst", "数据分析师", "pro", Decimal("50000"), Decimal("50000"), 100_000),
-        ("u_admin", "系统管理员", "pro", Decimal("100000"), Decimal("100000"), 200_000),
+        ("u_common", "普通用户", "basic", Decimal("10000"), Decimal("50000"), Decimal("5000")),
+        ("u_analyst", "数据分析师", "pro", Decimal("50000"), Decimal("50000"), Decimal("5000")),
+        ("u_admin", "系统管理员", "pro", Decimal("100000"), Decimal("100000"), Decimal("10000")),
     ]
 
     async with pool.connection() as conn:
@@ -370,7 +370,7 @@ async def ensure_tables(
                     await cur.execute(
                         """
                         INSERT INTO llm_user_account (
-                            user_id, display_name, tier, balance_points, daily_limit_points, alert_5m_tokens
+                            user_id, display_name, tier, balance_points, daily_limit_points, alert_5m_points
                         ) VALUES (%s, %s, %s, %s, %s, %s)
                         """,
                         u,
